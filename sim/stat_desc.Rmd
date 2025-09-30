@@ -1,0 +1,1437 @@
+---
+title: "Analyse et Simulation d'Enquêtes Multimodes Séquentielles"
+author: "Ali Nour Guedemi ABDELWAHID"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    keep_tex: true
+    toc: true
+  html_document:
+    toc: true
+    toc_float: true
+    theme: united
+    code_folding: hide
+header-includes:
+  - \usepackage{tcolorbox}
+  - \definecolor{mybrown}{RGB}{150, 100, 50}
+format:
+  html: # Le document est formaté pour produire une page HTML.
+    toc: true # toc: true active active une table des matières.
+    html-math-method: katex # katex permet d’écrire des équations en LaTeX.
+    css: styles.css # styles.css peut servir à styliser la page.
+---
+
+# Parte 0 : Chargement des bibliothèques et préparation de l’environnement
+
+```{r}
+# Supprime les messages et avertissements dans les blocs R
+# message: false
+# warning: false
+
+# Installe le package 'pacman', s’il n’est pas déjà installé, pour installer et charger les packages
+if (!"pacman" %in% rownames(installed.packages()))
+  install.packages("pacman")
+```
+
+```{r}
+# Installation facultative de packages supplémentaires
+pacman::p_install(mvtnorm, force = FALSE)  # Pour générer des vecteurs gaussiens multivariés
+pacman::p_install(MatchIt, force = FALSE)  # Pour le matching (utilisé dans les contre-factuels)
+```
+
+```{r}
+# Charge le package 'devtools' et toutes les fonctions du projet local
+pacman::p_install(devtools, force = FALSE)
+devtools::load_all()
+```
+
+```{r}
+# Charge les bibliothèques nécessaires via pacman
+pacman::p_load(dplyr)       # Manipulation de données
+options(dplyr.summarise.inform = FALSE)  # Supprime les messages d'information de dplyr
+pacman::p_load(tibble)      # Pour les tibbles (data frames améliorés)
+pacman::p_load(tidyr)       # Pour la manipulation de données en format tidy
+pacman::p_load(glue)        # Pour construire des chaînes de caractères dynamiques
+pacman::p_load(ggplot2)     # Pour la visualisation
+theme_set(theme_light())    # Définit un thème clair pour les graphiques
+
+library(purrr) # ou library(tidyverse) pour la boucle et la jointure de données
+
+library(patchwork) # Pour combiner les graphiques
+
+library(gt) # Pour créer des tableaux gt
+```
+
+
+# Partie 1 : Cadre de la simulation
+
+Cette section décrit le cadre de la simulation, y compris la génération de la population, des covariables, des résultats potentiels et des probabilités de sélection.
+
+# 1.1. Génération des covariables (âge et sexe) à partir de la pyramide des âges française
+
+```{r}
+# Fonction pour générer les covariables à partir de la pyramide des âges française
+# library(dplyr)
+
+gen_covariates <- function(N) {
+  pyramid <- read.csv("./population_pyramid_FR_2022.csv", header = TRUE, dec = ".") %>%
+    mutate(sex = if_else(sex == "Man", 1L, 0L))  # encode Man=1, Woman=0
+
+  # Tirage avec probas
+  groupUnits <- sample(seq_len(nrow(pyramid)), size = N, replace = TRUE, prob = pyramid$percentage)
+
+  # Matrice finale : intercept, age, sex
+  Z <- tibble(
+    const = 1.0,
+    age   = pyramid$age[groupUnits],
+    sex   = pyramid$sex[groupUnits]
+  )
+
+  # Conversion en matrice numérique
+  Z <- data.matrix(Z)
+  storage.mode(Z) <- "double"
+  Z
+}
+```
+
+# 1.2. Résultats potentiels (Potential Outcomes)
+
+Cette fonction genère les résultats potentiels en tenant compte de trois hpothèses sur ces derniers.
+
+```{r}
+# Fonction pour centrer un vecteur afin que sa somme soit égale à une valeur N (Ce n'est pas necessaire étant donné que la moyenne des Y est égale à 1)
+center_sum_to_N <- function(Y, N) {
+  adjustment <- (sum(Y) - N) / length(Y)
+  return(Y - adjustment)
+}
+```
+
+```{r}
+
+#' @param Z vecteur des covariables
+#' @param beta1 
+#' @param sigma1 & @param sigma2 ecart-type, vecteur de ecart-type (s'il y a hétéroscédasticité) ou matrice de covariance (en cas de dépendance)
+#' @param sigma12 covariance entre les deux modes, vecteur de covariance entre les deux modes pour chaque unité (hétéroscédasticité) ou matrice de covariance croisée entre les deux modes (dépendance)
+#' @param rho coéfficient de corrélation
+
+gen_potential_outcomes <- function(Z,
+                                   beta1,
+                                   beta2 = NULL,
+                                   sigma1 = 1,
+                                   sigma2 = sigma1,
+                                   sigma12 = NULL,
+                                   rho = 1,
+                                   center_sum = FALSE
+                                   ) {
+  
+  N <- nrow(Z)
+  
+  # Calcul des espérances
+  Y1exp <- as.vector(Z %*% beta1)
+  Y2exp <- as.vector(if (is.null(beta2)) Y1exp else Z %*% beta2)
+
+  # Helpers
+  is_scalar <- function(x) is.numeric(x) && length(x) == 1L
+  is_lenN   <- function(x) is.numeric(x) && length(x) == N
+  is_matN   <- function(x) is.matrix(x)  && all(dim(x) == c(N, N))
+
+  # Détection du "mode matrice" (dépendance entre unités)
+  matrix_mode <- is_matN(sigma1) || is_matN(sigma2) || is_matN(sigma12)
+
+  # Construction des erreurs
+  if (matrix_mode) {
+    # --- MODE DÉPENDANCE ENTRE UNITÉS : matrices N×N ---
+    # Normalise les entrées en matrices N×N
+    to_Sigma <- function(s, default = 0) {
+      if (is_matN(s)) {
+        s
+      } else if (is_lenN(s)) {
+        diag(s^2) # variance diagonale à partir d'écarts-types
+      } else if (is_scalar(s)) {
+        diag(rep(as.numeric(s)^2, N))
+      } else if (is.null(s)) {
+        diag(rep(default, N))
+      } else stop("sigma* doit être scalaire, vecteur de longueur N ou matrice N×N.")
+    }
+
+    # sigma1 et sigma2 sont des écarts-types s’ils sont scalaires/vecteurs; en matrices on assume variances/covariances
+    Sigma1 <- if (is_matN(sigma1)) sigma1 else to_Sigma(sigma1)
+    Sigma2 <- if (is_matN(sigma2)) sigma2 else to_Sigma(sigma2)
+
+    if (is.null(sigma12)) {
+      # Si non fourni: utilise rho pour contruire une cross-cov diagonale
+      # (pas d’hypothèse forte sur l’off-diagonal faute d’info)
+      if (!is.numeric(rho)) stop("rho doit être numérique si sigma12 est NULL en mode matrice.")
+      rho_vec <- if (length(rho) == 1L) rep(rho, N) else if (length(rho) == N) rho else stop("rho doit être scalaire ou de longueur N.")
+      rho_vec <- pmin(pmax(rho_vec, -1), 1)
+      Sigma12 <- diag(rho_vec * sd1 * sd2)
+    } else if (is_matN(sigma12)) {
+      Sigma12 <- sigma12
+    } else if (is_lenN(sigma12)) {
+      # vecteur de covariances (diagonale uniquement)
+      Sigma12 <- diag(as.numeric(sigma12))
+    } else if (is_scalar(sigma12)) {
+      # covariance uniforme diagonale
+      Sigma12 <- diag(rep(as.numeric(sigma12), N))
+      # Avertissement implicite: covariance hors-diagonale inconnue => zéros
+    } else stop("sigma12 doit être NULL, scalaire, vecteur de longueur N ou matrice N×N.")
+
+    # Covariance jointe 2N × 2N
+    Sigma <- rbind(
+      cbind(Sigma1,  Sigma12),
+      cbind(t(Sigma12), Sigma2)
+    )
+
+    # Option: sécuriser PSD (nearPD) si besoin
+    # if (!isTRUE(all(eigen(Sigma, symmetric = TRUE, only.values = TRUE)$values >= -1e-8))) {
+    #   Sigma <- as.matrix(Matrix::nearPD(Sigma)$mat)
+    # }
+
+    eps <- mvtnorm::rmvnorm(n = 1L, mean = rep(0, 2L * N), sigma = Sigma)
+    e1 <- eps[1, seq_len(N)]
+    e2 <- eps[1, N + seq_len(N)]
+    
+  } else {
+    # --- MODE INDEPENDANT ENTRE UNITÉS : homoscédasticité/hétéroscédasticité ---
+    # Écarts-types par unité
+    
+    if (is_scalar(sigma1) && is_scalar(sigma2) && (is_scalar(sigma12) || is_scalar(rho))) {
+      # Cas homoscédastique
+      
+      if (is.null(sigma12))
+        sigma12 <- rho * sigma1 * sigma2
+      
+      cov_matrix <- matrix(c(
+        sigma1^2,
+        sigma12,
+        sigma12,
+        sigma2^2
+      ), nrow = 2)
+    
+      errors <- mvtnorm::rmvnorm(n = N, mean = c(0, 0), sigma = cov_matrix)
+      e1 <- errors[, 1]
+      e2 <- errors[, 2]
+    
+    } else {
+      # Cas hétéroscédastique : bloc-diagonale
+      
+      sd1 <- if (is_scalar(sigma1)) rep(sigma1, N) else if (is_lenN(sigma1)) sigma1 else stop("sigma1 doit être scalaire ou de longueur N.")
+      sd2 <- if (is_scalar(sigma2)) rep(sigma2, N) else if (is_lenN(sigma2)) sigma2 else stop("sigma1 doit être scalaire ou de longueur N.")
+  
+      # Si sigma12 est fourni, on l'utilise comme covariance
+      if (!is.null(sigma12)) {
+        cov12 <- if (is_scalar(sigma12)) rep(sigma12, N) else if (is_lenN(sigma12)) sigma12 else stop("En mode indépendant, sigma12 doit être NULL, scalaire ou vecteur de longueur N.")
+      } else {
+        rho_vec <- if (is_scalar(rho)) rep(rho, N) else if (is_lenN(rho)) rho else stop("rho doit être scalaire ou de longueur N.")
+        cov12 <- rho_vec * sd1 * sd2
+      }
+
+      # Construction de la matrice de covariance bloc-diagonale
+      Sigma_blocks <- lapply(1:N, function(i) {
+        matrix(c(sd1[i]^2, cov12[i],
+                 cov12[i], sd2[i]^2), nrow = 2)
+      })
+      
+      # Sigma <- Matrix::bdiag(Sigma_blocks) |> as.matrix()
+      # 
+      # # Génération des erreurs
+      # eps <- mvtnorm::rmvnorm(1, mean = rep(0, 2 * N), sigma = Sigma)
+      # e1 <- eps[1, seq(1, 2 * N, by = 2)]
+      # e2 <- eps[1, seq(2, 2 * N, by = 2)]
+      
+      # Génération des erreurs par blocs (sans densification globale qui peut être coûteuse en mémoire)
+      eps_list <- lapply(Sigma_blocks, function(S_block) {
+        S_dense <- as.matrix(S_block)  # conversion locale, petite taille
+        mvtnorm::rmvnorm(1, mean = rep(0, nrow(S_dense)), sigma = S_dense)
+      })
+      
+      # Fusion des blocs
+      eps <- do.call(cbind, eps_list)
+      eps <- eps[1, ]  # vecteur final
+      
+      # Séparation des erreurs
+      e1 <- eps[seq(1, length(eps), by = 2)]
+      e2 <- eps[seq(2, length(eps), by = 2)]
+      
+    }
+  }
+  
+  Y1 <- Y1exp + e1
+  Y2 <- Y2exp + e2
+  
+  if (center_sum) {
+    # Centrage de Y1 et Y2 pour que leurs sommes soient exactement N
+    Y1 <- center_sum_to_N(Y1, N)
+    Y2 <- center_sum_to_N(Y2,N)
+  }
+
+  tibble::tibble(
+    Y1 = Y1,
+    Y2 = Y2
+  )
+}
+```
+
+# 1.3. Probabilités de sélection de mode
+
+Cette section est cruciale. Nous définissons ici le mécanisme par lequel les individus décident de répondre ou non aux différents modes de l'enquête. Le rapport repose sur trois hypothèses fondamentales concernant ce mécanisme, que nous allons rendre paramétrables afin de pouvoir les tester.
+
+### Hypothèse 1 : La Non-Confusion (Unconfoundedness)
+
+-   **Signification (Section 4.2.2)** : La décision de répondre est indépendante des résultats potentiels, conditionnellement aux covariables connues. Mathématiquement, `R ⊥ Y | X, S`. En d'autres termes, les covariables `X` (âge, sexe, etc.) sont suffisantes pour expliquer la propension à répondre ; `Y` n'apporte pas d'information supplémentaire. C'est l'hypothèse qui justifie l'utilisation de la régression logistique sur `X` pour corriger le biais de non-réponse.
+
+-   **Comment la rélâcher (de manière réaliste)** : Sur le terrain, cette hypothèse est violée non pas parce que la réponse dépend directement de Y (une valeur que personne ne connaît à l'avance), mais parce qu'elle dépend d'une autre variable auxiliaire `A` qui est elle-même corrélée à Y. Nous allons introduire une dépendance directe de la probabilité de réponse à cette variable. Cela simule le cas où, même à âge et sexe égaux, les personnes qui auraient une valeur de `A` plus élevée sont intrinsèquement plus (ou moins) susceptibles de répondre. C'est un cas de **variable omise** : le modèle de correction sur `X` seul est désormais mal spécifié.
+
+### Hypothèse 2 : L'Individualisme
+
+-   **Signification (Section 4.2.2)** : La décision de chaque unité de répondre est indépendante de la décision des autres unités. C'est l'hypothèse qui sous-tend l'utilisation d'un `glm` standard, qui suppose des observations indépendantes.
+
+-   **Comment la violer** : Nous allons simuler un **effet de grappe** (ou "effet d'enquêteur"). On regroupe artificiellement la population en grappes (ex: zones géographiques). Toutes les unités d'une même grappe partagent un effet aléatoire commun qui augmente ou diminue leur probabilité de réponse. Ces effets aléatoires sont centrés pour éviter tout biais global, tout en introduisant une dépendance intra-groupe. Leurs décisions ne sont donc plus indépendantes.
+
+# Hypothèse 3 : Le Probabilisme
+
+-   **Signification** : Chaque individu a une probabilité de répondre strictement supérieure à 0 et inférieure à 1 (`0 < p_k < 1`). Il n'y a pas de répondants ou de non-répondants "certains".
+
+-   **Comment la violer** : Nous allons introduire une règle **déterministe** pour un sous-groupe de la population. Par exemple, nous décrétons que toutes les personnes de plus de 85 ans ne répondent **jamais** au mode 1 (`p1k = 0`).
+
+La fonction suivante intègre des paramètres pour contrôler ces trois violations.
+
+```{r}
+gen_selection_probabilities <- function(Z, alpha,
+                                       violate_unconfoundedness = list(is_active = FALSE, A = NULL, delta = 0.1),
+                                       violate_individualism = list(is_active = FALSE, n_clusters = 1000, sd_effect = 0.5),
+                                       violate_probabilism = list(is_active = FALSE, condition = "age > 85", value = 0)) {
+  
+  
+  N <- nrow(Z)
+  
+  # Calcul du prédicteur linéaire
+  linear_predictor <- Z %*% alpha
+  
+  # Violation de la NON-CONFUSION
+  if (violate_unconfoundedness$is_active) {
+    # On ajoute un terme qui dépend directement de A
+    linear_predictor <- linear_predictor + violate_unconfoundedness$delta * violate_unconfoundedness$A
+  }
+  
+  # Violation de l'INDIVIDUALISME
+  if (violate_individualism$is_active) {
+    # On ajoute un effet de grappe partagé
+    clusters <- sample(seq_len(violate_individualism$n_clusters),
+                       N,
+                       replace = TRUE)
+    
+    cluster_effects <- scale(
+      rnorm(violate_individualism$n_clusters,
+            0,
+            violate_individualism$sd_effect
+            ),
+      center = TRUE,
+      scale = FALSE) # On centre les effets autour de zéro, sans changer leur échellepour. Cela fait que leur moyenne soit exactement nulle, donc pas de biais global dans le prédicteur linéaire.
+
+    linear_predictor <- linear_predictor + cluster_effects[clusters]
+  }
+
+  # Calcul des probabilités
+  
+  p <- plogis(linear_predictor)
+  
+  # Violation du PROBABILISME
+  if (violate_probabilism$is_active) {
+    # On applique une règle déterministe après le calcul logistique
+    rule_applies <- with(as.data.frame(Z), eval(str2lang(violate_probabilism$condition)))
+    p[rule_applies] <- violate_probabilism$value
+  }
+  
+  p
+  
+}
+```
+
+## 1.4. Echantillonnage
+
+Cette fonction permet de tirer un échantillon de taille `n` parmi `N` unités, en tenant compte d'un plan de sondage informatif ou non.
+
+Dans la pratique, un plan d'échantillonnage devient informatif lorsqu'il utilise des *variables auxiliaires*, notons-les A, qui ont deux propriétés : - Elles sont disponibles dans la base de sondage au moment de l'échantillonnage. - Elles sont fortement corrélées avec la variable d'intérêt Y, même après avoir pris en compte les covariables X que l'analyste utilisera pour la pondération.
+
+Le biais ne vient pas du fait que le plan dépend de A, mais du fait que l'analyste n'inclut pas A dans son modèle de correction (parce qu'il ne l'a pas, ou qu'il ne pense pas à l'utiliser). C'est un cas classique de biais par variable omise.
+
+*Exemples de variables auxiliaires A qui rendent un plan informatif :* - *Enquête sur le revenu (Y) :* A pourrait être le type de logement ou le code postal (disponible dans la base de sondage). Si on sur-échantillonne les zones résidentielles chères, le plan devient informatif. - *Enquête de santé (Y) :* A pourrait être le nombre de visites chez le médecin l'année précédente (donnée administrative). Si on sur-échantillonne les grands utilisateurs du système de santé, le plan devient informatif.
+
+```{r}
+#' @param N vecteur des covariables
+#' @param n taille de l'échantillon
+#' @param A vecteur de la variable auxiliaire A (doit être fourni si le plan est informatif)
+#' @param gamma0, @param gamma1 paramètres contrôlant la force de l'informativité
+#' gamma1 > 0 : les unités avec un A élevé ont plus de chances d'être éligibles.
+#' gamma1 < 0 : les unités avec un A faible ont plus de chances d'être éligibles.
+#' @return un vecteur d'identifiants des unités échantillonnées
+
+draw_sample <- function(N, n = ceiling(N / 10L), violate_non_informativeness = list(is_active = FALSE, A = NULL, gamma0 = -2, gamma1 = 0.2)) {
+  
+  # Plan non-informatif
+  if (!isTRUE(violate_non_informativeness$is_active)) {
+    return(sample(seq_len(N), size = n, replace = FALSE))
+  }
+  
+  # Plan informatif
+  
+  # Vérification des paramètres gamma0 et gamma1
+  for (nm in c("gamma0","gamma1")) {
+    val <- violate_non_informativeness[[nm]]
+    if (!is.numeric(val) || length(val) != 1L || is.na(val)) {
+      stop(sprintf("'%s' doit être un nombre simple et non-NA, trouvé: %s",
+                   nm, typeof(val)))
+    }
+  }
+  
+  # Vérification de la variable A
+  A <- violate_non_informativeness$A
+  if (is.null(A) || !is.numeric(A) || length(A) != N) {
+    stop("A doit être numérique et de longueur N pour un plan informatif.")
+  }
+  
+  selection_prob <- plogis(violate_non_informativeness$gamma0 + 
+                             violate_non_informativeness$gamma1 * A)
+  
+  # Tirage pondéré
+  sample.int(N, size = n, replace = FALSE, prob = selection_prob)
+
+}
+
+draw_sample0 <- function(
+  N,
+  n = ceiling(N / 10L),
+  violate_non_informativeness = list(is_active = FALSE, A = NULL, gamma0 = -2, gamma1 = 0.2)
+) {
+  # Plan non-informatif
+  if (!isTRUE(violate_non_informativeness$is_active)) {
+    return(sample.int(N, size = n, replace = FALSE))
+  }
+
+  # Plan informatif
+  A <- violate_non_informativeness$A
+  if (is.null(A)) stop("La variable A doit être fournie pour un plan informatif.")
+  if (!is.numeric(A) || length(A) != N) stop("A doit être numérique et de longueur N.")
+
+  g0 <- suppressWarnings(as.numeric(violate_non_informativeness$gamma0))
+  g1 <- suppressWarnings(as.numeric(violate_non_informativeness$gamma1))
+  if (anyNA(c(g0, g1))) stop("gamma0 et gamma1 doivent être numériques.")
+
+  selection_prob <- plogis(g0 + g1 * A)
+  if (!all(is.finite(selection_prob))) stop("Probabilités de sélection non finies.")
+
+  # Tirage pondéré
+  sample.int(N, size = n, replace = FALSE, prob = selection_prob)
+}
+```
+
+## 1.5. Probabilités d'échantillonnage (SAS)
+
+```{r}
+# Probabilités d'inclusion d'ordre 1
+pi_SRS <- function(n, N){
+  pi <- rep(n / N, N)
+  pi
+}
+
+# Matrice des probabilités d’inclusion d’ordre 2
+piMat_SRS <- function(n, N) {
+  pi_mat <- matrix(n * (n - 1L) / (N * (N - 1L)), nrow = N, ncol = N)
+  diag(pi_mat) <- n / N  # Probabilité d’inclusion marginale
+  pi_mat
+}
+```
+
+
+## 3.2. configuration générale
+
+```{r}
+N = 10000   # Taille de la population
+n = 16 / 100 * N    # Taille de l'échantillon
+
+# Fixe le générateur aléatoire pour assurer la reproductibilité
+RNGkind(kind = "L'Ecuyer-CMRG")
+set.seed(145L)
+
+# Génération des covariables
+Z <- gen_covariates(N)
+
+# Définition du vecteur utilisé pour générer l'espérance des résultats potentiels Y1
+beta1 <- c(0.0, -0.1, 4.0)
+
+# Ajustement du terme constant (beta1[1]) pour que la moyenne des espérances conditionnelles des résultats potentiels soit égale à 1. Cela permet de normaliser les résultats simulés.
+beta1[1L] <- 1.0 - mean(Z %*% beta1)
+
+# Définition des écart-types et de la corrélation pour générer les erreurs des résultats potentiels
+sigma1 <- 1.0  # Ecart-type pour le mode 1
+sigma2 <- sigma1  # Ecart-type pour le mode 2 (idéalement, on suppose qu'ils sont égaux pour simplifier)
+rho <- 1  # Les erreurs des deux modes sont parfaitement corrélées
+
+# Poids pour l'estimateur combiné t_phi
+constPhi <- 0.5
+phi <- rep(constPhi, N)
+
+# Coefficients pour les modèles logistiques de sélection des modes
+alpha1 <- c(0.55, -0.015, -0.4)  # Pour le mode m1  (Web)
+alpha2 <- c(1.0, -0.01, -0.3)    # Pour le mode m2 (Téléphone)
+```
+
+### Coéfficients pour le modèle logistique global
+
+On ajuste le modèle logistique global pour qu’il approxime au mieux les probabilités de réponse du protocole séquentiel. Ainsi, on utilise les fonctions `score_logit_a` et `hessian_logit_a` pour calculer respectivement le gradient et la matrice hessienne du modèle logistique global. Ces deux fonctions sont utilisées dans une descente de Newton pour l'optimisation des paramètres du modèle global.
+
+```{r}
+# Initialisation du vecteur de paramètres
+alphaa <- c(+1.3, -0.01, -0.35)
+
+# Fonction score (gradient)
+score_logit_a <- function(alphaa, Z, p1, p2) {
+  paPrime <- p1 + (1.0 - p1) * p2  # Probabilité séquentielle
+  pa <- plogis(Z %*% alphaa)        # Probabilité estimée par le modèle global
+  pabar <- 1.0 - pa
+  2.0 * t(Z) %*% (pa * pabar * (pa - paPrime))  # Gradient
+}
+
+# Fonction hessienne (matrice des dérivées secondes)
+hessian_logit_a <- function(alphaa, Z, p1, p2) {
+  paPrime <- p1 + (1.0 - p1) * p2
+  pa <- plogis(Z %*% alphaa)
+  pabar <- 1.0 - pa
+
+  # Calcul du hessien complet
+  2.0 * diag(pa * pabar^2L * (pa - paPrime)) * t(Z) %*% Z + 
+    2.0 * diag(pa^2L * pabar * (pa - paPrime)) * t(Z) %*% Z +
+      2.0 * diag(pa^2L * pabar^2L) * t(Z) %*% Z
+}
+```
+
+### Effet de mesure
+
+En cas d'effet de mesure, on considère un deuxième paramètre beta2 pour le calcul de l'espérance des résultats potentiels Y2. Comme pour beta, le terme constant du beta2 peut être aussi ajusté pour que la moyenne de l'espérance conditionnelle des Y2k soit égale à 1.
+
+```{r}
+# Définition du vecteur utilisé pour générer l'espérance des résultats potentiels Y2
+beta2 <- c(0.0, -0.3, 4.0)
+
+# Ajustement du terme constant (beta2[1]) pour que la moyenne des espérances soit égale à 1
+beta2[1L] <- 1.0 - mean(Z %*% beta2)
+```
+
+### Hétéroscédasticité individuelle
+
+Au lieu de passer sigma1 et sigma2 comme des scalaires (valeurs uniques), on les passe comme des vecteurs de taille N (une valeur différente par individu). De même pour la covariance, si besoin. - sigma1_k\^2 est la variance du résultat potentiel sous le mode 1 pour l’individu (k) - sigma2_k\^2 idem pour le mode 2 - sigma12_k est la covariance potentielle entre les deux modes pour l’individu (k) (souvent 0 sauf modélisation avancée)
+
+```{r}
+# Supposons une hétéroscédasticité générée :
+sigma1_het <- sqrt(1 + Z[,2]^2)    # variance qui croît avec l'âge
+sigma2_het <- sqrt(2 + 0.5*Z[,2])  # autre dépendance
+sigma12_het <- rep(0, N)          # pas de covariance individuelle
+
+# On peut aussi générer des variances et covariances aléatoires
+# sigma1_het <- rnorm(N, mean = 1.0, sd = 0.2)
+# sigma2_het <- rnorm(N, mean = 1.0, sd = 0.2)
+# sigma12_het <- rnorm(N, mean = 0.0, sd = 0.1)
+```
+
+### Dépendance des résultats potentiels
+
+-   sigma1 : matrice de covariance des résultats potentiels du mode 1, donc $\sigma_{kl}^{1} = \operatorname{cov}(Y_{1,k}, Y_{1,l})$
+
+-   sigma2 : idem pour le mode 2.
+
+-   sigma12 : matrice de covariance croisée entre les modes, $\sigma_{kl}^{12} = \operatorname{cov}(Y_{1,k}, Y_{2,l})$
+
+```{r}
+# Pour limiter le temps de calcul, on utilise des paramètres réduits pour ce scénario
+N_dep = N / 10
+n_dep = n / 10 # ou 16 / 100 * N_dep
+M_dep = M / 10
+
+RNGkind(kind = "L'Ecuyer-CMRG")
+set.seed(145L)
+Z_dep <- gen_covariates(N_dep)
+
+# Nombre de groupes ou clusters
+G <- 20
+
+# Attribution aléatoire des individus à des groupes (ex: familles, zones géographiques)
+groupes <- sample(1:G, N_dep, replace = TRUE)
+
+# Variance individuelle pour chaque unité (peut dépendre des covariables)
+sd1 <- 2 # Ecart-type commun pour le mode 1
+sd2 <- 3 # Ecart-type commun pour le mode 2
+
+# Covariance intra-groupe (dépendance dans le groupe, 0.5 pour l'exemple)
+cov_intra_group1 <- 0.5
+cov_intra_group2 <- 0.8
+cov_intra_group12 <- 0.3
+
+# Génération de la matrice Sigma1 (covariances pour Y1)
+sigma1_dep <- matrix(0, nrow=N_dep, ncol=N_dep)
+for (g in 1:G) {
+  idx <- which(groupes == g)
+  # Covariance intra-groupe hors diagonale
+  sigma1_dep[idx, idx] <- cov_intra_group1
+}
+# Diagonale = variance individuelle
+diag(sigma1_dep) <- sd1^2
+
+# Génération de la matrice Sigma2 (covariances pour Y2)
+sigma2_dep <- matrix(0, nrow=N_dep, ncol=N_dep)
+for (g in 1:G) {
+  idx <- which(groupes == g)
+  sigma2_dep[idx, idx] <- cov_intra_group2
+}
+diag(sigma2_dep) <- sd2^2
+
+# Génération de la matrice Sigma12 (covariances croisées entre Y1 et Y2)
+sigma12_dep <- matrix(0, nrow=N_dep, ncol=N_dep)
+for (g in 1:G) {
+  idx <- which(groupes == g)
+  sigma12_dep[idx, idx] <- cov_intra_group12
+}
+# Diagonale = covariance intra-individuelle entre Y1 et Y2
+diag(sigma12_dep) <- 0.6 * sd1 * sd2      # 0.6 est le coefficient de corrélation intra-individuelle
+```
+
+
+# Partie 4 : Statistique descriptive
+
+## 4.1. Description de la population
+
+```{r}
+Z_data <- as.data.frame(Z)
+
+sex <- factor(Z_data$sex)
+levels(sex) <- c("Woman", "Man")
+```
+
+```{r}
+cat("About the age:\n")
+summary(Z_data$age)
+cat("About the sex:\n")
+table(sex)
+```
+
+```{r}
+# Renommer les colonnes
+data <- Z_data[, c("sex", "age")]
+data$sex <- sex
+
+# Recode des niveaux pour affichage en français
+data$sex <- factor(data$sex, levels = c("Woman", "Man"), labels = c("Femme", "Homme"))
+
+# Graphique
+plot_distribution_age_sex <- ggplot(data) + 
+  geom_density(aes(x = age, colour = sex)) +
+  labs(
+    title = "Distribution de l’âge selon le sexe",
+    subtitle = "",
+    x = "Âge",
+    y = "Densité",
+    colour = "Sexe"
+  ) + 
+  theme(
+    title = element_text(hjust = 0.1, size = 12, face = "bold"),
+    axis.title.x = element_text(size = 8, face = "bold", hjust = 0.5),
+    axis.title.y = element_text(size = 8, face = "bold", hjust = 0.5),
+    axis.text.x = element_text(size = 8, angle = 1, hjust = 1),
+    axis.text.y = element_text(size = 8)
+  )
+
+# Affichage du graphique
+print(plot_distribution_age_sex)
+
+# Moyenne d'âge par sexe
+data %>% 
+  group_by(sex) %>% 
+  summarise(meanAge = mean(age))
+
+rm(data)
+
+# # Sauvegarde du graphique
+# ggsave(
+#   filename = "resultats/plot_distribution_age_sex.png",
+#   plot = plot_distribution_age_sex,
+#   width = 8, height = 5, dpi = 300
+# )
+# 
+# # Sauvegarde du graphique sans titre
+# plot_distribution_age_sex_sans_titre <- plot_distribution_age_sex + labs(title = NULL, subtitle = NULL)
+#
+# ggsave(
+#   filename = "resultats/plot_distribution_age_sex_sans_titre.png",
+#   plot = plot_distribution_age_sex_sans_titre,
+#   width = 10, height = 6, dpi = 300
+# )
+```
+
+## 4.2. Description des résultats potentiels
+```{r}
+set.seed(123L)
+
+Y_none <- gen_potential_outcomes(Z,
+                              beta1,
+                              beta1,
+                              sigma1,
+                              sigma2,
+                              rho)
+
+Y_absence_mesure_effect <- gen_potential_outcomes(Z,
+                              beta1,
+                              beta2,
+                              sigma1,
+                              sigma2,
+                              rho)
+
+Y_homoscedasticity <- gen_potential_outcomes(Z,
+                              beta1,
+                              beta1,
+                              sigma1_het,
+                              sigma2_het,
+                              sigma12_het)
+
+Y_independence <- gen_potential_outcomes(Z_dep,
+                              beta1,
+                              beta1,
+                              sigma1_dep,
+                              sigma2_dep,
+                              sigma12_dep
+                              )
+
+
+# Fonction pour générer chaque graphique
+plot_distribution_Y <- function(Y, sous_titre, N = nrow(Y)) {
+  data.frame(Y = c(Y$Y1, Y$Y2),
+           mode = factor(rep(c("m1", "m2"), each = N))) %>%
+  ggplot(aes(x = Y, color = mode)) +
+  geom_density() +
+  labs(
+    title = "",
+    subtitle = sous_titre,
+    x = "Valeur simulée",
+    y = "Densité",
+    colour = "Mode"
+  ) +
+  theme(
+    axis.title.x = element_text(size = 8, face = "bold", hjust = 0.5),
+    axis.title.y = element_text(size = 8, face = "bold", hjust = 0.5),
+    axis.text.x = element_text(size = 8, angle = 1, hjust = 1),
+    axis.text.y = element_text(size = 8)
+  )
+}
+
+# Création des 4 graphiques
+g1 <- plot_distribution_Y(Y_none, "Aucune hypothèse relâchée")
+g2 <- plot_distribution_Y(Y_absence_mesure_effect, " Absence d'effet de mesure")
+g3 <- plot_distribution_Y(Y_homoscedasticity, "Homoscédasticité")
+g4 <- plot_distribution_Y(Y_independence, "Indépendance entre les unités")
+
+# Combinaison en 2 lignes, 2 colonnes et légende commune
+figure_distribution_Y <- (g1 + g2) / (g3 + g4) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+figure_distribution_Y <- figure_distribution_Y +
+  plot_annotation(
+    title = "Distribution de Y1 et Y2 selon l'hypothèse relâchée",
+    subtitle = "Effets des violations d’hypothèses sur Y1 et Y2"
+  ) &
+  theme(
+    plot.title = element_text(hjust = 0.5, size = 12, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5, size = 10, face = "italic")
+  )
+
+# Affichage
+print(figure_distribution_Y)
+
+# # Sauvegarde du graphique
+# ggsave(
+#   filename = "resultats/figure_distrubtion_Y.png",
+#   plot = figure_distribution_Y,
+#   width = 10, height = 8, dpi = 300
+# )
+# 
+# # Sauvegarde du graphique sans titre
+# figure_distribution_Y_sans_titre <- figure_distribution_Y + plot_annotation(title = NULL)
+# ggsave(
+#   filename = "resultats/figure_distrubtion_Y_sans_titre.png",
+#   plot = figure_distribution_Y_sans_titre,
+#   width = 10, height = 8, dpi = 300
+# )
+```
+
+## 4.3. Mcanismes de selection de réponse (non-confus, individualiste et probabiliste)
+
+### Mécanisme de réponse séquentiel
+
+#### Distribution de p1 et p2 selon l'hypothèse relâchée
+```{r}
+p1_none <- gen_selection_probabilities(Z, alpha1)
+p2_none <- gen_selection_probabilities(Z, alpha2)
+
+
+A <- Y_none$Y1 + rnorm(N, 0, 1)
+p1_unconfoundedness <- gen_selection_probabilities(Z,
+                                                   alpha1,
+                                                   violate_unconfoundedness = list(is_active = TRUE,
+                                                                                   A = A,
+                                                                                   delta = 0.1)
+                                                   )
+
+p2_unconfoundedness <- gen_selection_probabilities(Z,
+                                                   alpha2,
+                                                   violate_unconfoundedness = list(is_active = TRUE,
+                                                                                   A = A,
+                                                                                   delta = 0.1)
+                                                   )
+
+p1_individualism <- gen_selection_probabilities(Z,
+                                                alpha1,
+                                                violate_individualism = list(is_active = TRUE,
+                                                                             n_clusters = 1000,
+                                                                             sd_effect = 0.5)
+                                                )
+p2_individualism <- gen_selection_probabilities(Z,
+                                                alpha2,
+                                                violate_individualism = list(is_active = TRUE,
+                                                                             n_clusters = 1000,
+                                                                             sd_effect = 0.5)
+                                                )
+
+p1_probabilism <- gen_selection_probabilities(Z,
+                                              alpha1,
+                                              violate_probabilism = list(is_active = TRUE,
+                                                                         condition = "age > 85",
+                                                                         value = 0)
+                                              )
+p2_probabilism <- gen_selection_probabilities(Z,
+                                              alpha2
+                                              )
+
+# Fonction pour générer chaque graphique
+plot_distribution_p <- function(p1, p2, sous_titre, N = nrow(p1)) {
+  data.frame(mode = factor(rep(c("m1", "m2"), each = N), 
+                         levels = c("m1", "m2")), 
+           prob = c(p1, p2)) %>% 
+  ggplot() + 
+  geom_density(aes(x = prob, color = mode)) +
+  labs(
+    title = "",
+    subtitle = sous_titre,
+    x = "Probabilité de selection de mode",
+    y = "Densité",
+    colour = "Mode"
+  ) +
+  theme(
+    axis.title.x = element_text(size = 8, face = "bold", hjust = 0.5),
+    axis.title.y = element_text(size = 8, face = "bold", hjust = 0.5),
+    axis.text.x = element_text(size = 8, angle = 1, hjust = 1),
+    axis.text.y = element_text(size = 8)
+  )
+}
+
+
+# Création des 4 graphiques
+h1 <- plot_distribution_p(p1_none, p2_none, "Aucune hypothèse relâchée")
+h2 <- plot_distribution_p(p1_unconfoundedness, p2_unconfoundedness, "Non confusion")
+h3 <- plot_distribution_p(p1_individualism, p2_individualism, "Individualisme")
+h4 <- plot_distribution_p(p1_probabilism, p2_probabilism, "Probabilisme")
+
+figure_distribution_p1_p2 <- (h1 + h2) / (h3 + h4) +
+  plot_layout(guides = "collect") & 
+  theme(legend.position = "bottom")
+
+figure_distribution_p1_p2 <- figure_distribution_p1_p2 +
+  plot_annotation(
+    title = "Distributions de p1 et p2 (modèle séquentiel) selon l'hypothèse relâchée",
+    subtitle = "Effets des violations d’hypothèses sur p1 et p2"
+  ) &
+  theme(
+    plot.title = element_text(hjust = 0.5, size = 12, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5, size = 10, face = "italic")
+  )
+
+# Affichage
+print(figure_distribution_p1_p2)
+
+# # Sauvegarde du graphique
+# ggsave(
+#   filename = "resultats/figure_distrubtion_p1_p2.png",
+#   plot = figure_distribution_p1_p2,
+#   width = 10, height = 8, dpi = 300
+# )
+# 
+# # Sauvegarde du graphique sans titre
+# figure_distribution_p1_p2_sans_titre <- figure_distribution_p1_p2 + plot_annotation(title = NULL)
+# ggsave(
+#   filename = "resultats/figure_distrubtion_p1_p2_sans_titre.png",
+#   plot = figure_distribution_p1_p2_sans_titre,
+#   width = 10, height = 8, dpi = 300
+# )
+```
+
+Quelques détails sur $p_{1k}$ and $p_{2k}$:
+
+```{r}
+glue("m1 probabilities:\n")
+summary(p1_none) %>% print()
+glue("m2 probabilities:\n")
+summary(p2_none) %>% print()
+```
+
+```{r}
+p1_none[sex == "Man"] %>% summary()
+p1_none[sex == "Woman"] %>% summary()
+```
+
+Probability to answer by $m_2$ under to the sequential protocol (i.e. do not answer by $m_1$ and agree to answer by $m_2$):
+```{r}
+pRep2_none <- (1.0 - p1_none) * p2_none
+pRep2_unconfoundedness <- (1.0 - p1_unconfoundedness) * p2_unconfoundedness
+pRep2_individualism <- (1.0 - p1_individualism) * p2_individualism
+pRep2_probabilism <- (1.0 - p1_probabilism) * p2_probabilism
+
+summary(pRep2_none)
+```
+
+#### Distribution de probabilité de répondre selon l'hypothèse relâchée
+```{r}
+pRep_none <- p1_none + (1.0 - p1_none) * p2_none
+pRep_unconfoundedness <- p1_unconfoundedness + (1.0 - p1_unconfoundedness) * p2_unconfoundedness
+pRep_individualism <- p1_individualism + (1.0 - p1_individualism) * p2_individualism
+pRep_probabilism <- p1_probabilism + (1.0 - p1_probabilism) * p2_probabilism
+
+# Fonction pour générer chaque graphique
+plot_distribution_pRep <- function(pRep, sous_titre, N = nrow(pRep)) {
+  data.frame(pRep = pRep) %>% 
+    ggplot() + 
+    geom_density(aes(pRep)) +
+    labs(
+      title = "",
+      subtitle = sous_titre,
+      x = "Probabilité de répondre si échantillonné (p_1k + [1 - p_1k]p_2k)",
+      y = "Densité"
+    ) +
+    theme(
+      axis.title.x = element_text(size = 8, face = "bold", hjust = 0.5),
+      axis.title.y = element_text(size = 8, face = "bold", hjust = 0.5),
+      axis.text.x = element_text(size = 8, angle = 1, hjust = 1),
+      axis.text.y = element_text(size = 8)
+    )
+}
+
+# Création des 4 graphiques
+g1 <- plot_distribution_pRep(pRep_none, "Aucune hypothèse relâchée")
+g2 <- plot_distribution_pRep(pRep_unconfoundedness,"Non confusion")
+g3 <- plot_distribution_pRep(pRep_individualism, "Individualisme")
+g4 <- plot_distribution_pRep(pRep_probabilism, "Probabilisme")
+
+
+figure_distribution_pRep <- (g1 + g2) / (g3 + g4) +
+  plot_layout(axis_titles = "collect") &
+  theme(legend.position = "bottom")
+
+figure_distribution_pRep <- figure_distribution_pRep +
+  plot_annotation(
+    title = "Distribution de répondre (modèle séquentiel) selon l'hypothèse relâchée",
+    subtitle = "Effets des violations d’hypothèses sur la probabilité de répondre"
+  ) &
+  theme(
+    plot.title = element_text(hjust = 0.5, size = 12, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5, size = 10, face = "italic")
+  )
+
+# Affichage
+print(figure_distribution_pRep)
+
+# # Sauvegarde du graphique
+# ggsave(
+#   filename = "resultats/figure_distrubtion_pRep.png",
+#   plot = figure_distribution_pRep,
+#   width = 10, height = 8, dpi = 300
+# )
+# 
+# # Sauvegarde du graphique sans titre
+# figure_distribution_pRep_sans_titre <- figure_distribution_pRep + plot_annotation(title = NULL)
+# ggsave(
+#   filename = "resultats/figure_distrubtion_pRep_sans_titre.png",
+#   plot = figure_distribution_pRep_sans_titre,
+#   width = 10, height = 8, dpi = 300
+# )
+```
+
+#### Espérance et variance de Sr., Smr et Sa selon l'hypothèse relâchée
+
+```{r}
+f <- 1.6 / 10.0
+n <- f * N
+
+expSizeSr_none <- f * sum(p1_none)
+expSizeSr_unconfoundedness <- f * sum(p1_unconfoundedness)
+expSizeSr_individualism <- f * sum(p1_individualism)
+expSizeSr_probabilism <- f * sum(p1_probabilism)
+
+
+pi <- rep(f, N)
+pi_mat <- piMat_SRS(n, N)
+pCov <- pi2_to_covarInc(pi_mat)
+
+varSizeSr_none <- f * sum(p1_none * (1.0 - p1_none)) + 
+  t(p1_none) %*% pCov %*% p1_none %>% 
+  as.numeric()
+varSizeSr_unconfoundedness <- f * sum(p1_unconfoundedness * (1.0 - p1_unconfoundedness)) + 
+  t(p1_unconfoundedness) %*% pCov %*% p1_unconfoundedness %>% 
+  as.numeric()
+varSizeSr_individualism <- f * sum(p1_individualism * (1.0 - p1_individualism)) +
+  t(p1_individualism) %*% pCov %*% p1_individualism %>% 
+  as.numeric()
+varSizeSr_probabilism <- f * sum(p1_probabilism * (1.0 - p1_probabilism)) +
+  t(p1_probabilism) %*% pCov %*% p1_probabilism %>% 
+  as.numeric()
+```
+
+
+```{r}
+expSizeSmr_none <- f * sum(pRep2_none)
+expSizeSmr_unconfoundedness <- f * sum(pRep2_unconfoundedness)
+expSizeSmr_individualism <- f * sum(pRep2_individualism)
+expSizeSmr_probabilism <- f * sum(pRep2_probabilism)
+
+varSizeSmr_none <- f * sum(pRep2_none * (1.0 - p2_none)) + 
+  f * sum(pRep2_none * (1.0 - p1_none)) +
+  t(pRep2_none) %*% pCov %*% pRep2_none %>% 
+  as.numeric()
+varSizeSmr_unconfoundedness <- f * sum(pRep2_unconfoundedness * (1.0 - p2_unconfoundedness)) +
+  f * sum(pRep2_unconfoundedness * (1.0 - p1_unconfoundedness)) +
+  t(pRep2_unconfoundedness) %*% pCov %*% pRep2_unconfoundedness %>% 
+  as.numeric()
+varSizeSmr_individualism <- f * sum(pRep2_individualism * (1.0 - p2_individualism)) +
+  f * sum(pRep2_individualism * (1.0 - p1_individualism)) +
+  t(pRep2_individualism) %*% pCov %*% pRep2_individualism %>% 
+  as.numeric()
+varSizeSmr_probabilism <- f * sum(pRep2_probabilism * (1.0 - p2_probabilism)) +
+  f * sum(pRep2_probabilism * (1.0 - p1_probabilism)) +
+  t(pRep2_probabilism) %*% pCov %*% pRep2_probabilism %>% 
+  as.numeric()
+
+
+# glue("Expected size of Smr_none : {expSizeSmr_none}")
+# glue("Variance of the size of Smr_none : {varSizeSmr_none}")
+```
+
+```{r}
+expSizeSa_none <- expSizeSr_none + expSizeSmr_none
+expSizeSa_unconfoundedness <- expSizeSr_unconfoundedness + expSizeSmr_unconfoundedness
+expSizeSa_individualism <- expSizeSr_individualism + expSizeSmr_individualism
+expSizeSa_probabilism <- expSizeSr_probabilism + expSizeSmr_probabilism
+
+varSizeSa_none <- f * sum(pRep2_none * (1.0 - p2_none)) + 
+  f * sum(p1_none * (1.0 - p1_none) * (1.0 - p2_none)) +
+  t(p1_none + pRep2_none) %*% pCov %*% (p1_none + pRep2_none) %>% 
+  as.numeric()
+varSizeSa_unconfoundedness <- f * sum(pRep2_unconfoundedness * (1.0 - p2_unconfoundedness)) +
+  f * sum(p1_unconfoundedness * (1.0 - p1_unconfoundedness) * (1.0 - p2_unconfoundedness)) +
+  t(p1_unconfoundedness + pRep2_unconfoundedness) %*% pCov %*% (p1_unconfoundedness + pRep2_unconfoundedness) %>% 
+  as.numeric()
+varSizeSa_individualism <- f * sum(pRep2_individualism * (1.0 - p2_individualism)) +
+  f * sum(p1_unconfoundedness * (1.0 - p1_individualism) * (1.0 - p2_individualism)) +
+  t(p1_individualism + pRep2_individualism) %*% pCov %*% (p1_individualism + pRep2_individualism) %>% 
+  as.numeric()
+varSizeSa_probabilism <- f * sum(pRep2_probabilism * (1.0 - p2_probabilism)) +
+  f * sum(p1_probabilism * (1.0 - p1_probabilism) * (1.0 - p2_probabilism)) +
+  t(p1_probabilism + pRep2_probabilism) %*% pCov %*% (p1_probabilism + pRep2_probabilism) %>% 
+  as.numeric()
+
+# rm(pRep2_none, pRep2_unconfoundedness, pRep2_individualism, pRep2_probabilism)
+# rm(expSizeSr_none, expSizeSr_unconfoundedness, expSizeSr_individualism, expSizeSr_probabilism)
+# rm(varSizeSr_none, varSizeSr_unconfoundedness, varSizeSr_individualism, varSizeSr_probabilism)
+# rm(expSizeSmr_none, expSizeSmr_unconfoundedness, expSizeSmr_individualism, expSizeSmr_probabilism)
+# rm(varSizeSmr_none, varSizeSmr_unconfoundedness, varSizeSmr_individualism, varSizeSmr_probabilism)
+# rm(expSizeSa_none, expSizeSa_unconfoundedness, expSizeSa_individualism, expSizeSa_probabilism)
+# rm(varSizeSa_none, varSizeSa_unconfoundedness, varSizeSa_individualism, varSizeSa_probabilism)
+```
+
+```{r}
+h1 = list(
+  Espérance = c(expSizeSr_none, expSizeSmr_none, expSizeSa_none),
+  Variance = c(varSizeSr_none, varSizeSmr_none, varSizeSa_none)
+)
+h2 = list(
+  Espérance = c(expSizeSr_unconfoundedness, expSizeSmr_unconfoundedness, expSizeSa_unconfoundedness),
+  Variance = c(varSizeSr_unconfoundedness, varSizeSmr_unconfoundedness, varSizeSa_unconfoundedness)
+)
+h3 = list(
+  Espérance = c(expSizeSr_individualism, expSizeSmr_individualism, expSizeSa_individualism),
+  Variance = c(varSizeSr_individualism, varSizeSmr_individualism, varSizeSa_individualism)
+  )
+h4 = list(
+  Espérance = c(expSizeSr_probabilism, expSizeSmr_probabilism, expSizeSa_probabilism),
+  Variance = c(varSizeSr_probabilism, varSizeSmr_probabilism, varSizeSa_probabilism)
+)
+
+stats_s = list(Aucune = h1, 'Non-confusion' = h2, Individualisme = h3, Probabilisme = h4)
+
+# Création du tableau récapitulatif
+
+# Extraction des statistiques et création du tableau
+# Transformer la liste en data.frame
+table_stats_s <- do.call(rbind, lapply(stats_s, function(x) c(x$Espérance, x$Variance))) %>%
+  as.data.frame()
+
+# Ajouter les noms de colonnes
+colnames(table_stats_s) <- c("Sr_E", "Smr_E", "Sa_E", "Sr_V", "Smr_V", "Sa_V")
+
+# Ajouter les noms de lignes comme colonne
+table_stats_s <- tibble::rownames_to_column(table_stats_s, var = "Hypothèse relâchée")
+
+
+# Création du tableau avec gt
+library(gt) # Pour créer des tableaux gt
+gt_table_stats_s <- table_stats_s %>%
+  gt(rowname_col = "Hypothèse relâchée") %>%
+  tab_spanner(label = "Espérance", columns = c("Sr_E", "Smr_E", "Sa_E")) %>%
+  tab_spanner(label = "Variance", columns = c("Sr_V", "Smr_V", "Sa_V")) %>%
+  cols_label(
+    Sr_E = "Sr.", Smr_E = "Smr", Sa_E = "Sa",
+    Sr_V = "Sr.", Smr_V = "Smr", Sa_V = "Sa"
+  ) %>%
+  tab_header(
+    title = "Espérance et variance de Sr., Smr et Sa selon l'hypothèse relâchée",
+    subtitle = "Mécanisme séquentiel"
+  ) %>%
+  fmt_number(columns = everything(), decimals = 2)
+
+# Affichage du tableau
+gt_table_stats_s
+
+# # Sauvegarde du tableau en png
+# library(webshot2) # Pour sauvegarder les tableaux gt en image
+# gtsave(gt_table_stats_s, "resultats/gt_table_stats_s.png")
+```
+
+
+### Mécanisme de réponse global
+
+Optimisation des paramètres du modèle global pour qu’il approxime au mieux les probabilités de réponse du protocole séquentiel : On cherche le vecteur $\alpha_a$ qui, pour un modèle logistique global, donne les probabilités $p_{ak}$ les plus proches de $p_{1k} + (1-p_{1k})p_{2k}$ avec un mécanisme logistique séquentiel.
+
+```{r}
+it <- 0L
+
+while (it < 50L)
+{
+  it <- it + 1L
+  alphaa_new_none <- alphaa - solve(hessian_logit_a(alphaa, Z, p1_none, p2_none)) %*% score_logit_a(alphaa, Z, p1_none, p2_none)
+  alphaa_new_unconfoundedness <- alphaa - solve(hessian_logit_a(alphaa, Z, p1_unconfoundedness, p2_unconfoundedness)) %*% score_logit_a(alphaa, Z, p1_unconfoundedness, p2_unconfoundedness)
+  alphaa_new_individualism <- alphaa - solve(hessian_logit_a(alphaa, Z, p1_individualism, p2_individualism)) %*% score_logit_a(alphaa, Z, p1_individualism, p2_individualism)
+  alphaa_new_probabilism <- alphaa - solve(hessian_logit_a(alphaa, Z, p1_probabilism, p2_probabilism)) %*% score_logit_a(alphaa, Z, p1_probabilism, p2_probabilism)
+}
+
+rm(it)
+
+alphaa_new_none <- as.vector(alphaa_new_none)
+alphaa_new_unconfoundedness <- as.vector(alphaa_new_unconfoundedness)
+alphaa_new_individualism <- as.vector(alphaa_new_individualism)
+alphaa_new_probabilism <- as.vector(alphaa_new_probabilism)
+
+
+pa_none <- gen_selection_probabilities(Z, alphaa_new_none)
+pa_unconfoundedness <- gen_selection_probabilities(Z,
+                                                   alphaa_new_unconfoundedness,
+                                                   violate_unconfoundedness = list(is_active = TRUE,
+                                                                                   A = A,
+                                                                                   delta = 0.1)
+                                                   )
+pa_individualism <- gen_selection_probabilities(Z,
+                                                alphaa_new_individualism,
+                                                violate_individualism = list(is_active = TRUE,
+                                                                             n_clusters = 1000,
+                                                                             sd_effect = 0.5)
+                                                )
+pa_probabilism <- gen_selection_probabilities(Z,
+                                              alphaa_new_probabilism,
+                                              violate_probabilism = list(is_active = TRUE,
+                                                                         condition = "age > 85",
+                                                                         value = 0)
+                                              )
+
+# Fonction pour générer chaque graphique
+plot_distribution_pa <- function(pa, sous_titre, N = nrow(pa)) {
+  data.frame(pa = pa) %>% 
+    ggplot() + 
+    geom_density(aes(pa)) +
+    labs(
+      title = "",
+      subtitle = sous_titre,
+      x = "Probabilité de répondre si échantillonné",
+      y = "Densité"
+    ) +
+    theme(
+      axis.title.x = element_text(size = 8, face = "bold", hjust = 0.5),
+      axis.title.y = element_text(size = 8, face = "bold", hjust = 0.5),
+      axis.text.x = element_text(size = 8, angle = 1, hjust = 1),
+      axis.text.y = element_text(size = 8)
+    )
+}
+
+# Création des 4 graphiques
+g1 <- plot_distribution_pa(pa_none, "Aucune hypothèse relâchée")
+g2 <- plot_distribution_pa(pa_unconfoundedness,"Non confusion")
+g3 <- plot_distribution_pa(pa_individualism, "Individualisme")
+g4 <- plot_distribution_pa(pa_probabilism, "Probabilisme")
+
+
+figure_distribution_pa <- (g1 + g2) / (g3 + g4) +
+  plot_layout(axis_titles = "collect") &
+  theme(legend.position = "bottom")
+
+figure_distribution_pa <- figure_distribution_pa +
+  plot_annotation(
+    title = "Distribution de répondre (modèle global) selon l'hypothèse relâchée",
+    subtitle = "Effets des violations d’hypothèses sur la probabilité de répondre"
+  ) &
+  theme(
+    plot.title = element_text(hjust = 0.5, size = 12, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5, size = 10, face = "italic")
+  )
+
+# Affichage
+print(figure_distribution_pa)
+
+# # Sauvegarde du graphique
+# ggsave(
+#   filename = "resultats/figure_distrubtion_pa.png",
+#   plot = figure_distribution_pa,
+#   width = 10, height = 8, dpi = 300
+# )
+# 
+# # Sauvegarde du graphique sans titre
+# figure_distribution_pa_sans_titre <- figure_distribution_pa + plot_annotation(title = NULL)
+# ggsave(
+#   filename = "resultats/figure_distrubtion_pa_sans_titre.png",
+#   plot = figure_distribution_pa_sans_titre,
+#   width = 10, height = 8, dpi = 300
+# )
+```
+
+#### Espérance et variance de Sa selon l'hypothèse relâchée
+```{r}
+get_stats_Sa_g <- function(pa) {
+  expSizeSa <- f * sum(pa)
+  varSizeSa <- f * sum(pa * (1.0 - pa)) + 
+  t(pa) %*% pCov %*% pa %>% 
+  as.numeric()
+  return(c('Espérance' = expSizeSa, Variance = varSizeSa))
+}
+
+table_stats_Sa_g <- rbind(
+  Aucune         = get_stats_Sa_g(pa_none),
+  `Non-confusion` = get_stats_Sa_g(pa_unconfoundedness),
+  Individualisme = get_stats_Sa_g(pa_individualism),
+  Probabilisme   = get_stats_Sa_g(pa_probabilism)
+)
+
+# Création du tableau avec gt
+gt_table_stats_Sa_g <- as.data.frame(table_stats_Sa_g) %>%
+  rownames_to_column("Hypothèse relâchée") %>%
+  gt(rowname_col = "Hypothèse relâchée") %>%
+  tab_header(
+    title = "Espérance et variance de Sa selon l'hypothèse relâchée",
+    subtitle = "Mécanisme globale"
+  ) %>%
+  fmt_number(columns = everything(), decimals = 4)
+
+# Affichage du tableau
+gt_table_stats_Sa_g
+
+# # Sauvegarde du tableau en png
+# gtsave(gt_table_stats_Sa_g, "resultats/gt_table_stats_Sa_g.png")
+```
+
+
+### Comparaison entre les deux mécanismes
+
+#### Distribution de probabilité de répondre selon le mécanisme et l'hypothèse relâchée
+```{r}
+# Fonction pour générer chaque graphique
+plot_distribution_pRep_pa <- function(pRep, pa, sous_titre, N = nrow(pRep)) {
+  data.frame(p = c(pRep, pa),
+           mechanism = factor(rep(c("sequentiel", "global"), each = N),
+                              levels = c("sequentiel", "global"))) %>% 
+    ggplot() + 
+    geom_density(aes(p, color = mechanism)) +
+    labs(
+      title = "",
+      subtitle = sous_titre,
+      x = "Probabilité de répondre si échantillonné",
+      y = "Densité",
+      colour = "Mécanisme"
+    ) +
+    theme(
+      axis.title.x = element_text(size = 8, face = "bold", hjust = 0.5),
+      axis.title.y = element_text(size = 8, face = "bold", hjust = 0.5),
+      axis.text.x = element_text(size = 8, angle = 1, hjust = 1),
+      axis.text.y = element_text(size = 8)
+    )
+}
+
+# Création des 4 graphiques
+g1 <- plot_distribution_pRep_pa(pRep_none, pa_none, "Aucune hypothèse relâchée")
+g2 <- plot_distribution_pRep_pa(pRep_unconfoundedness, pa_unconfoundedness,"Non confusion")
+g3 <- plot_distribution_pRep_pa(pRep_individualism, pa_individualism, "Individualisme")
+g4 <- plot_distribution_pRep_pa(pRep_probabilism, pa_probabilism, "Probabilisme")
+
+
+figure_distribution_pRep_pa <- (g1 + g2) / (g3 + g4) +
+  plot_layout(guides = "collect") &
+  theme(legend.position = "bottom")
+
+figure_distribution_pRep_pa <- figure_distribution_pRep_pa +
+  plot_annotation(
+    title = "Distribution de probabilité de répondre selon le mécanisme et l'hypothèse relâchée",
+    subtitle = "Effets des violations d’hypothèses sur la probabilité de répondre selon le mécanisme"
+  ) &
+  theme(
+    plot.title = element_text(hjust = 0.5, size = 12, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5, size = 10, face = "italic")
+  )
+
+# Affichage
+print(figure_distribution_pRep_pa)
+
+# # Sauvegarde du graphique
+# ggsave(
+#   filename = "resultats/figure_distrubtion_pRep_pa.png",
+#   plot = figure_distribution_pRep_pa,
+#   width = 10, height = 8, dpi = 300
+# )
+# 
+# # Sauvegarde du graphique sans titre
+# figure_distribution_pRep_pa_sans_titre <- figure_distribution_pRep_pa + plot_annotation(title = NULL)
+# ggsave(
+#   filename = "resultats/figure_distrubtion_pRep_pa_sans_titre.png",
+#   plot = figure_distribution_pRep_pa_sans_titre,
+#   width = 10, height = 8, dpi = 300
+# )
+```
+
+#### Espérance et variance de Sa selon le mécanisme et l'hypothèse relâchée
+```{r}
+h1 = list(
+  Sequentiel = c(expSizeSa_none, varSizeSa_none),
+  Global = c(table_stats_Sa_g["Aucune","Espérance"], table_stats_Sa_g["Aucune","Variance"])
+)
+h2 = list(
+  Sequentiel = c(expSizeSa_unconfoundedness, varSizeSa_unconfoundedness),
+  Global = c(table_stats_Sa_g["Non-confusion","Espérance"], table_stats_Sa_g["Non-confusion","Variance"])
+)
+h3 = list(
+  Sequentiel = c(expSizeSa_individualism, varSizeSa_individualism),
+  Global = c(table_stats_Sa_g["Individualisme","Espérance"], table_stats_Sa_g["Individualisme","Variance"])
+  )
+h4 = list(
+  Sequentiel = c(expSizeSa_probabilism, varSizeSa_probabilism),
+  Global = c(table_stats_Sa_g["Probabilisme","Espérance"], table_stats_Sa_g["Probabilisme","Variance"])
+)
+
+stats_Sa = list(Aucune = h1, 'Non-confusion' = h2, Individualisme = h3, Probabilisme = h4)
+
+# Extraction des statistiques et création du tableau
+# Transformer la liste en data.frame
+table_stats_Sa <- do.call(rbind, lapply(stats_Sa, function(x) c(x$Sequentiel, x$Global))) %>%
+  as.data.frame()
+
+# Ajouter les noms de colonnes
+colnames(table_stats_Sa) <- c("Espérance_s", "Variance_s", "Espérance_g", "Variance_g")
+
+# Ajouter les noms de lignes comme colonne
+table_stats_Sa <- tibble::rownames_to_column(table_stats_Sa, var = "Hypothèse relâchée")
+
+# Création du tableau avec gt
+gt_table_stats_Sa <- table_stats_Sa %>%
+  gt(rowname_col = "Hypothèse relâchée") %>%
+  tab_spanner(label = "Sequentiel", columns = c("Espérance_s", "Variance_s")) %>%
+  tab_spanner(label = "Global", columns = c("Espérance_g", "Variance_g")) %>%
+  cols_label(
+    Espérance_g = "Espérance", Variance_s = "Variance",
+    Espérance_g = "Espérance", Variance_g = "Variance"
+  ) %>%
+  tab_header(
+    title = "Espérance et variance de Sa selon le mécanisme et l'hypothèse relâchée",
+    subtitle = "Comparaison entre le mécanisme séquentiel et global"
+  ) %>%
+  fmt_number(columns = everything(), decimals = 2)
+
+# Affichage du tableau
+gt_table_stats_Sa
+
+# # Sauvegarde du tableau en png
+# gtsave(gt_table_stats_Sa, "resultats/gt_table_stats_Sa.png")
+```
+
+#### RMSE et MA entre les mécanismes selon l'hypothèse relâchée
+La racine de l’erreur quadratique moyenne (REQM ou RMSE en anglais pour Root Mean Square Error) entre les mécanismes pour la probabilité de répondre
+
+Plus le RMSE est petit, plus les valeurs produites par les deux mécanismes sont proches les unes des autres. Autrement dit, un RMSE faible signifie que les deux mécanismes génèrent des probabilités de réponse très similaires.
+
+Cela permet de quantifier à quel point un mécanisme alternatif (par exemple, mécanisme global) s’écarte du mécanisme de référence (mécanisme séquentiel). C’est une façon rigoureuse de dire : “Ce modèle est presque équivalent à celui de base” ou au contraire “Il introduit une vraie différence”.
+
+<!-- Cela permet de quantifier à quel point un mécanisme alternatif (par exemple, avec une hypothèse relâchée) s’écarte du mécanisme de référence. C’est une façon rigoureuse de dire : “Ce modèle est presque équivalent à celui de base” ou au contraire “Il introduit une vraie différence”. -->
+
+Contrairement au RMSE, le MAE	a une faible sensibilité aux grandes erreurs et son interprétation est robuste.
+
+```{r}
+get_errors <- function(pa, p1, p2) {
+  RMSE <- sqrt(mean(((pa - (p1 + (1.0 - p1) * p2))^2L)))
+  MAE <- mean(abs(pa - (p1 + (1.0 - p1) * p2)))
+  return(c(RMSE = RMSE, MAE = MAE))
+}
+
+errors <- rbind(
+  Aucune         = get_errors(pa_none, p1_none, p2_none),
+  `Non-confusion` = get_errors(pa_unconfoundedness, p1_unconfoundedness, p2_unconfoundedness),
+  Individualisme = get_errors(pa_individualism, p1_individualism, p2_individualism),
+  Probabilisme   = get_errors(pa_probabilism, p1_probabilism, p2_probabilism)
+)
+
+library(tibble)
+library(gt)
+
+gt_table_errors <- as.data.frame(errors) %>%
+  rownames_to_column("Hypothèse relâchée") %>%
+  gt(rowname_col = "Hypothèse relâchée") %>%
+  tab_header(
+    title = "Écart moyen entre les mécanismes de réponse",
+    subtitle = "Comparaison des erreurs RMSE et MAE selon l’hypothèse relâchée"
+  ) %>%
+  fmt_number(columns = everything(), decimals = 4)
+
+# Affichage du tableau
+gt_table_errors
+
+# # Sauvegarde du tableau en png
+# gtsave(gt_table_errors, "resultats/table_errors.png")
+```
+
+
+<!-- Statistics on the Mean Absolute Error (MAE): -->
+<!-- ```{r} -->
+<!-- summary(abs(pa_none - (p1_none + (1.0 - p1_none) * p2_none))) -->
+<!-- ``` -->
+
+<!-- Statistics on the Absolute Error rate: -->
+
+<!-- ```{r} -->
+<!-- summary(abs(pa_none - (p1_none + (1.0 - p1_none) * p2_none)) / (p1_none + (1.0 - p1_none) * p2_none)) -->
+<!-- ecdf(abs(pa_none - (p1_none + (1.0 - p1_none) * p2_none)) / -->
+<!--        (p1_none + (1.0 - p1_none) * p2_none))(c(0.05, 0.08, 0.1, 0.2)) -->
+<!-- ``` -->
+
+<!-- Main population for whom the global logistic model is incorrect (absolute error ratio superior to 0.1): -->
+
+<!-- ```{r} -->
+<!-- Z[abs(pa_none - (p1_none + (1.0 - p1_none) * p2_none)) / (p1_none + (1.0 - p1_none) * p2_none) > 0.1, -->
+<!--   c("age", "sex")] %>% summary() -->
+<!-- ``` -->

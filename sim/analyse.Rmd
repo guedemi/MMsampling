@@ -1,0 +1,417 @@
+---
+title: "Analyse et Simulation d'Enquêtes Multimodes Séquentielles"
+author: "Ali Nour Guedemi ABDELWAHID"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: true
+  html_document:
+    toc: true
+    toc_float: true
+    theme: united
+    code_folding: hide
+format:
+  html: # Le document est formaté pour produire une page HTML.
+    toc: true # toc: true active active une table des matières.
+    html-math-method: katex # katex permet d’écrire des équations en LaTeX.
+    css: styles.css # styles.css peut servir à styliser la page.
+---
+
+# Parte 0 : Chargement des bibliothèques et préparation de l’environnement
+
+```{r}
+# Supprime les messages et avertissements dans les blocs R
+# message: false
+# warning: false
+
+# Installe le package 'pacman' s’il n’est pas déjà installé
+if (!"pacman" %in% rownames(installed.packages()))
+  install.packages("pacman")
+```
+
+```{r}
+# Charge les bibliothèques nécessaires via pacman
+pacman::p_load(dplyr)       # Manipulation de données
+options(dplyr.summarise.inform = FALSE)  # Supprime les messages d'information de dplyr
+pacman::p_load(tibble)      # Pour les tibbles (data frames améliorés)
+pacman::p_load(tidyr)       # Pour la manipulation de données en format tidy
+pacman::p_load(glue)        # Pour construire des chaînes de caractères dynamiques
+pacman::p_load(ggplot2)     # Pour la visualisation
+theme_set(theme_light())    # Définit un thème clair pour les graphiques
+
+library(purrr) # ou library(tidyverse) pour la boucle et la jointure de données
+
+pacman::p_load(knitr, kableExtra) # Pour les tableaux 
+```
+
+
+# Partie 5 : Analyse des Résultats
+
+Cette section implémente une analyse rigoureuse des résultats en respectant le protocole de division des itérations de simulation en deux sous-ensembles indépendants.
+
+On prend le `tibble` `resSimulation` contenant les résultats bruts des `M` itérations et on le transforme en tableaux et graphiques synthétiques pour l'analyse.
+
+Etant donné que `resSimulation` contient des résultats basés sur des `N`, `n`, `M` différents (Résultats Hétérogènes), nous devons en tenir compte dans l'analyse.
+
+**Le problème :** Nous ne pouvons **pas comparer directement** la variance du scénario 4 (calculée avec `N=1000`) à celle du scénario 1 (calculée avec `N=10000`). Les variances dépendent de `N` et `n`. Une variance de 5000 pour le scénario 4 est peut-être, en proportion, bien pire qu'une variance de 50000 pour le scénario 1.
+
+**La solution : Analyse des métriques relatives.**
+
+Au lieu de regarder la variance brute, on doit regarder des indicateurs qui sont moins dépendants de la taille de l'échantillon. Cela permettra de faire une comparaison juste et rigoureuse entre tous les scénarios.
+
+1.  **Le Biais Relatif :** `Biais Relatif = Biais / Vrai_Total` Le vrai total dépend de `N`. `Biais / N` est une bonne mesure.
+
+2.  **Le Coefficient de Variation (CV) :** `CV = sqrt(Variance) / Vrai_Total` C'est la meilleure métrique pour comparer la variabilité. L'écart-type (`sqrt(Variance)`) est mis à l'échelle par la grandeur de ce que nous estimons. Un CV de 0.1 (10%) est comparable entre les scénarios.
+
+
+## Chargement des résultats pré-calculés
+
+Exemples de vérification de la reproductibilité (en cas de parallelisation sur plusieurs coeurs et calcVariance = TRUE, penser à activer le reordonnancement via la fonction smart_parallel pour une vérification plus facile et efficace de la reproductibilité.) :
+
+1 - Toutes les données
+
+all.equal(`simulation_results_windows_N=1000_M=20_M_dep=10_n_clusters=100`, `simulation_results_11_coeurs_N=1000_M=20_M_dep=10_n_clusters=100_reorder=TRUE`, tolerance = .Machine$double.eps^0.5)
+
+2 - Une colonne caratère
+
+all.equal(`simulation_results_windows_N=1000_M=20_M_dep=10_n_clusters=100`$estimand, `simulation_results_11_coeurs_N=1000_M=20_M_dep=10_n_clusters=100_reorder=TRUE`$estimand)
+
+3 - Une colonne numérique
+
+all.equal(`simulation_results_windows_N=1000_M=20_M_dep=10_n_clusters=100`$estimation, `simulation_results_11_coeurs_N=1000_M=20_M_dep=10_n_clusters=100_reorder=TRUE`$estimation, tolerance = .Machine$double.eps^0.5)
+
+4 - La somme d'une colonne numérique
+
+all.equal(sum(`simulation_results_windows_N=1000_M=20_M_dep=10_n_clusters=100`$estimation), sum(`simulation_results_11_coeurs_N=1000_M=20_M_dep=10_n_clusters=100`$estimation), tolerance = .Machine$double.eps^0.5)
+
+5 - La somme d'une colonne numérique (version exacte, sans tolérance)
+
+sum(`simulation_results_windows_N=1000_M=20_M_dep=10_n_clusters=100`$estimation) == 
+  sum(`simulation_results_11_coeurs_N=1000_M=20_M_dep=10_n_clusters=100`$estimation)
+
+```{r}
+# On charge le fichier .rds et on l'assigne à une variable (ici, on la renomme resSimulation)
+resSimulation <- readRDS(file = "simulation_results_11_coeurs_N=1000_M=20_M_dep=10_n_clusters=100_reorder=TRUE.rds")
+
+# On charge aussi le résumé des temps
+timing_summary <- readRDS(file = "simulation_timing_11_coeurs_N=1000_M=20_M_dep=10_n_clusters=100_reorder=TRUE.rds")
+
+# Chargement des librairies nécessaires
+pacman::p_load(knitr, kableExtra, dplyr, tidyr, ggplot2, gridExtra, rlist, purrr)
+
+# Affichage d’un aperçu
+print(head(resSimulation))
+```
+
+## 5.0. Tableau des Temps d'Exécution
+
+Maintenant que nous avons généré (ou chargé) `timing_summary`, nous pouvons l'afficher.
+
+```{r show-timing-table, results='asis'}
+# On ordonne le tableau pour la lisibilité
+hyp_order <- c("Aucune", "Absence d'effet de mesure", "Homoscédasticité", 
+               "Indépendance", "Non-informativité", "Non-confusion", 
+               "Individualisme", "Probabilisme")
+
+timing_summary_ordered <- timing_summary %>%
+  mutate(hypothesis_violated = factor(hypothesis_violated, levels = hyp_order)) %>%
+  arrange(hypothesis_violated) %>%
+  select(`Scénario` = scenario_id, `Hypothèse violée` = hypothesis_violated, N = N, n = n, M = M, `Temps écoulé (secondes)` = elapsed_seconds)
+
+# Création de la ligne de total
+# On crée un tibble séparé pour la ligne de total
+total_row <- tibble(
+  `Scénario` = NA_integer_, # On utilise un NA du bon type
+  `Hypothèse violée` = "TOTAL",
+  N =  NA_integer_,
+  n =  NA_integer_,
+  M =  NA_integer_,
+  `Temps écoulé (secondes)` = sum(timing_summary_ordered$`Temps écoulé (secondes)`)
+)
+
+# On combine les données principales et la ligne de total
+final_table_data <- bind_rows(timing_summary_ordered, total_row)%>%
+  # Remplacement des NA par des chaînes vides pour une meilleure lisibilité
+  mutate(across(where(is.numeric), ~ ifelse(is.na(.), "", .)))
+
+# --- 3. Génération du tableau à partir du data frame final ---
+kbl(final_table_data,
+  format = if (knitr::is_latex_output()) "latex" else "html",
+  booktabs = TRUE,
+  caption = "Temps d'exécution pour chaque scénario de simulation",
+  label = "timing-table",
+  digits = 2,
+  align = "c"
+) %>%
+  kable_styling(
+    latex_options = if (knitr::is_latex_output()) "hold_position" else NULL,
+    bootstrap_options = if (knitr::is_latex_output()) NULL else c("striped", "hover", "condensed"),
+    full_width = FALSE
+  ) %>%
+  # On stylise la dernière ligne (qui est maintenant notre ligne de total)
+  row_spec(nrow(final_table_data), bold = TRUE, background = "#f2f2f2")
+```
+
+## 5.1. Agrégation des Résultats selon le Protocole Split-Sample et Calcul des Métriques
+
+La première étape consiste à calculer nos trois indicateurs de performance clés : le biais, la variance et l'erreur quadratique moyenne (EQM). Nous nous concentrons sur les estimateurs avec **poids estimés (`...EW`)**, car ils représentent le scénario réaliste de l'analyste.
+
+La **vraie valeur cible (l'estimand)** de la plupart des estimateurs est le total de la population, qui, par construction de la simulation, est égal à `N` en espérance. Nous utiliserons la colonne `expEstimand` (qui contient `N`) comme notre référence.
+
+Nous calculons les métriques en utilisant chaque moitié des itérations pour son rôle spécifique.
+
+-   **`subset = 1` (première moitié) :** Utilisé pour calculer le **biais** des estimateurs de totaux.
+-   **`subset = 2` (deuxième moitié) :** Utilisé pour calculer la **variance empirique** de ces mêmes estimateurs.
+
+L'Erreur Quadratique Moyenne (EQM) est ensuite reconstruite en combinant ces deux résultats indépendants.
+
+```{r}
+# --- 1. Calcul du BIAIS et de la VARIANCE APPROCHEE à partir de la première moitié des simulations ---
+bias_summary <- resSimulation %>%
+  filter(weights == "estimated", subset == 1) %>%
+  group_by(hypothesis_violated, estimand, N, n, M) %>%
+  summarise(
+    empirical_mean = mean(estimation, na.rm = TRUE),
+    true_total = first(expEstimand),
+    approximated_variance = mean(apprVar, na.rm = TRUE)
+  ) %>%
+  ungroup() %>%
+  mutate(bias = empirical_mean - true_total) %>%
+  select(hypothesis_violated, estimand, bias, approximated_variance, true_total, N, n, M)
+
+# --- 2. Calcul de la VARIANCE EMPIRIQUE à partir de la deuxième moitié des simulations ---
+variance_summary <- resSimulation %>%
+  filter(weights == "estimated", subset == 2) %>%
+  group_by(hypothesis_violated, estimand, N, n, M) %>%
+  summarise(
+    empirical_variance = var(estimation, na.rm = TRUE)
+  ) %>%
+  ungroup()
+
+# --- 3. Calcul de la VARIANCE THEORIQUE ---
+theoretical_variance_summary <- resSimulation %>%
+  filter(weights == "true") %>%
+  group_by(hypothesis_violated, estimand, N, n, M) %>%
+  summarise(
+    theoretical_variance = first(trueVar)
+  )
+
+# --- 4. Jointure des résultats et calcul de l'EQM, du ratio aV/eV et du ratio tV/eV ---
+df_list <- list(bias_summary, variance_summary, theoretical_variance_summary)
+results_summary <- reduce(df_list, full_join, by = c("hypothesis_violated", "estimand", "N", "n", "M")) %>%
+  mutate(
+    mse = bias^2 + empirical_variance,
+    ratio_aV_eV = approximated_variance / empirical_variance,
+    ratio_tV_eV = theoretical_variance / empirical_variance
+  )
+rm(df_list, bias_summary, variance_summary)
+
+# --- 5. Ajout des métriques relatives ---
+results_summary <- results_summary %>%
+mutate(
+  relative_bias = bias / true_total,
+  empirical_CV = sqrt(empirical_variance) / true_total,
+  relative_mse = mse / (true_total^2), # ou relative_bias^2 + cv^2
+  theoretical_CV = sqrt(theoretical_variance) / true_total,
+  approximated_CV = sqrt(approximated_variance) / true_total,
+)
+
+# Affichage d'un aperçu pour vérification
+print(head(results_summary))
+```
+
+## 5.2. Tableaux de Synthèse
+
+La fonction `create_summary_table` ci-dessous détecte automatiquement si on tricote en PDF ou si on travaille de manière interactive. Cette fonction de création de tableaux est conçue pour afficher un **aperçu HTML** dans RStudio et générer automatiquement le **code LaTeX** lors de la compilation en PDF.
+
+```{r}
+# --- Définition de l'ordre des lignes ---
+hyp_order <- c("Aucune", "Absence d'effet de mesure", "Homoscédasticité", 
+               "Indépendance", "Non-informativité", "Non-confusion", 
+               "Individualisme", "Probabilisme")
+
+# --- Définition de l'ordre des colonnes ---
+estimand_order <- c("t_1", "t_2", "t_phiy", "t_phiSizey", "t_nop1y", "t_ay")
+
+# --- Fonction de génération de tableaux (avec gestion des NA) ---
+create_summary_table <- function(data, value_col, caption_text, label_text) {
+  
+  table_data <- data %>%
+    select(hypothesis_violated, estimand, {{ value_col }}) %>%
+    mutate(
+      hypothesis_violated = factor(hypothesis_violated, levels = hyp_order),
+      estimand = factor(estimand, levels = estimand_order)
+    ) %>%
+    arrange(hypothesis_violated, estimand) %>% # Ordre des lignes et des colonnes
+    pivot_wider(names_from = estimand, values_from = {{ value_col }}) # Transformation en format large
+  
+  # Formatage des nombres (4 décimales, remplacement des NA par "---")
+  table_data <- table_data %>%
+  mutate(across(where(is.numeric), ~ ifelse(is.na(.), "", format(round(., 4), nsmall = 4))))
+  
+  # Remplacement des noms de colonnes par leur version LaTeX
+  latex_names <- c(
+    "hypothesis_violated" = "Hypothèse violée",
+    "t_1" = "$\\hat{t}_1$",
+    "t_2" = "$\\hat{t}_2$",
+    "t_phiy" = "$\\hat{t}_{y \\phi}$",
+    "t_phiSizey" = "$\\hat{t}_{y \\phi Size}$",
+    "t_nop1y" = "$\\hat{t}_{0s}$",
+    "t_ay" = "$\\hat{t}_{0g}$"
+  )
+  
+  names(table_data) <- latex_names[names(table_data)]
+
+  # Détection du format pour un affichage intelligent
+  output_format <- if (knitr::is_latex_output()) "latex" else "html"
+
+  kbl(table_data,
+    format = output_format,
+    booktabs = TRUE,
+    caption = caption_text, # Légende du tableau
+    label = label_text, # Label pour LaTeX
+    digits = 2, # Nombre de décimales (sans effet si on formate avant)
+    align = "c", # Centrer toutes les colonnes
+    escape = FALSE # Permet d'interpréter le LaTeX dans les noms de colonnes
+  ) %>%
+    kable_styling(
+      latex_options = if(output_format == "latex") c("hold_position", "striped") else NULL,
+      bootstrap_options = if(output_format == "html") c("striped", "hover", "condensed") else NULL,
+      font_size = if(output_format == "latex") 8 else 12, # Taille de la police
+      full_width = FALSE, # ne pas étendre sur toute la largeur
+      position = "center" # pour centrer le tableau
+    ) %>%
+    add_header_above(c(" " = 1, "Estimateurs" = 6), escape = FALSE) # Ajuster le nombre selon le nombre d'estimateurs
+  }
+```
+
+Maintenant, nous appelons cette fonction pour générer nos trois tableaux.
+
+```{r}
+# Tableau 1 : Biais relatif
+create_summary_table(results_summary, relative_bias, 
+                     "Biais relatif des estimateurs (calculé sur la 1ère moitié des itérations)", "relative_bias-table")
+
+# Tableau 2 : CV empirique
+create_summary_table(results_summary, empirical_CV, 
+                     "CV empirique des estimateurs (calculée sur la 2ème moitié des itérations)", "emprical_CV-table")
+
+# Tableau 3 : EQMR
+create_summary_table(results_summary, relative_mse, 
+                     "Erreur Quadratique Moyenne Relative (EQMR) des estimateurs", "relative_mse-table")
+
+# Tableau 4 : Ratio tV eV
+create_summary_table(results_summary, ratio_tV_eV, 
+                     "Qualité des variances théoriques des estimateurs", "ratio_tV_eV-table")
+
+# Tableau 4 bis : CV théorique
+create_summary_table(results_summary, theoretical_CV, 
+                     "CV théorique des estimateurs", "theoretical_CV-table")
+
+# Tableau 5 : Ratio aV eV
+create_summary_table(results_summary, ratio_aV_eV, 
+                     "Qualité des variances approchées", "ratio_aV_eV-table")
+
+# Tableau 5 bis : CV approchée
+create_summary_table(results_summary, approximated_CV, 
+                     "CV approchée des estimateurs (calculée sur la 1ère moitié des itérations)", "approximated_CV-table")
+```
+
+## 5.3. Graphiques de Comparaison
+
+Les graphiques permettent une comparaison visuelle rapide des performances.
+
+```{r plots-corrected, fig.width=10, fig.height=8}
+# Ordre des facteurs pour un affichage cohérent
+results_summary_plot <- results_summary %>%
+  mutate(
+    hypothesis_violated = factor(hypothesis_violated, levels = hyp_order),
+    estimand = factor(estimand, levels = estimand_order)
+  )
+
+# Créeation d'un vecteur de labels LaTeX
+latex_labels <- c(
+  "t_1" = expression(hat(t)[1]),
+  "t_2" = expression(hat(t)[2]),
+  "t_phiy" = expression(hat(t)[y * phi]),
+  "t_phiSizey" = expression(hat(t)[y * phi * Size]),
+  "t_nop1y" = expression(hat(t)[0 * s]),
+  "t_ay" = expression(hat(t)[0 * g])
+)
+
+# Graphique pour le Biais relatif
+plot_relative_bias <- 
+  ggplot(results_summary_plot, aes(x = estimand, y = relative_bias, fill = estimand)) + 
+  geom_col(position = "dodge") +
+  facet_wrap(~ hypothesis_violated, scales = "free_y", ncol = 4) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") + 
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7), legend.position = "none") +
+  labs( title = "Biais relatif des Estimateurs selon l'Hypothèse Violée", x = "Estimateur", y = "Biais relatif (biais / Vrai Total)" ) 
+
+# Graphique pour l'EQMR 
+plot_relative_mse <- 
+  ggplot(results_summary_plot, aes(x = estimand, y = relative_mse, fill = estimand)) +
+  geom_col(position = "dodge") + # Barres côte à côte
+  facet_wrap(~ hypothesis_violated, scales = "free_y", ncol = 4) + # Ajuster ncol selon le nombre d'hypothèses
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") + 
+  scale_x_discrete(labels = latex_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7), legend.position = "none") + # Rotation des labels x
+  labs( title = "Erreur Quadratique Moyenne Relative (EQMR) des Estimateurs", x = "Estimateur", y = "EQMR" ) 
+
+# Graphique pour l'EQMR mesurée avec une échelle logarithmique 
+plot_relative_mse_echelle_log <- 
+  ggplot(results_summary_plot, aes(x = estimand, y = relative_mse, fill = estimand)) +
+  geom_col(position = "dodge") + # Barres côte à côte
+  scale_y_log10(labels = scales::label_number(big.mark = " ")) + # Echelle logarithmique
+  facet_wrap(~ hypothesis_violated, scales = "free_y", ncol = 4) + # Ajuster ncol selon le nombre d'hypothèses
+  geom_hline(yintercept = 1, linetype = "dashed", color = "red") + # Ligne de référence à 1
+  scale_x_discrete(labels = latex_labels) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1, size = 7), legend.position = "none") + # Rotation des labels x
+  labs( title = "Erreur Quadratique Moyenne Relative (EQMR) des Estimateurs", subtitle = "NB : L'EQMR est mesurée avec une échelle logarithmique", x = "Estimateur", y = "EQMR (échelle log)" ) 
+
+# Afficher les graphiques 
+print(plot_relative_bias) 
+print(plot_relative_mse)
+print(plot_relative_mse_echelle_log)
+
+# # Sauvegarde des graphiques
+# ggsave(
+#   filename = "resultats/plot_relative_bias.png",  # ou .pdf, .svg, etc.
+#   plot = plot_relative_bias,
+#   width = 10, height = 6, units = "in", dpi = 300
+# )
+# ggsave(
+#   filename = "resultats/plot_relative_mse.png",  # ou .pdf, .svg, etc.
+#   plot = plot_relative_mse,
+#   width = 10, height = 6, units = "in", dpi = 300
+# )
+# 
+# ggsave(
+#   filename = "resultats/plot_relative_mse_echelle_log.png",  # ou .pdf, .svg, etc.
+#   plot = plot_relative_mse_echelle_log,
+#   width = 10, height = 6, units = "in", dpi = 300
+# )
+# 
+# # Sauvegarde des graphiques sans titre
+# plot_relative_bias_sans_titre <- plot_relative_bias + labs(title = NULL)
+# ggsave(
+#   filename = "resultats/plot_relative_bias_sans_titre.png",
+#   plot = plot_relative_bias_sans_titre,
+#   width = 10, height = 8, dpi = 300
+# )
+# 
+# plot_relative_mse_sans_titre  <- plot_relative_mse  + labs(title = NULL)
+# ggsave(
+#   filename = "resultats/plot_relative_mse_sans_titre.png",
+#   plot = plot_relative_mse_sans_titre,
+#   width = 10, height = 8, dpi = 300
+# )
+# 
+# plot_relative_mse_echelle_log_sans_titre  <- plot_relative_mse_echelle_log  + labs(title = NULL)
+# ggsave(
+#   filename = "resultats/plot_relative_mse_echelle_log_sans_titre.png",
+#   plot = plot_relative_mse_echelle_log_sans_titre,
+#   width = 10, height = 8, dpi = 300
+# )
+```
+

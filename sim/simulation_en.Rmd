@@ -1,0 +1,1596 @@
+---
+title: "Simulation"
+format:
+  html: # The document is formatted to produce an HTML page.
+    toc: true # toc: true activates a table of contents.
+    html-math-method: katex # katex allows writing equations in LaTeX.
+    css: styles.css # styles.css can be used to style the page.
+---
+
+# Part 0: Loading Libraries and Environment Setup
+
+```{r}
+# Suppresses messages and warnings in R blocks
+# message: false
+# warning: false
+
+# Install 'pacman' package if not already installed, for installing and loading packages
+if (!"pacman" %in% rownames(installed.packages()))
+  install.packages("pacman")
+```
+
+```{r}
+# Optional installation of additional packages
+pacman::p_install(mvtnorm, force = FALSE)  # For generating multivariate Gaussian vectors
+pacman::p_install(MatchIt, force = FALSE)  # For matching (used in counterfactuals)
+```
+
+```{r}
+# Loads 'devtools' package and all local project functions
+pacman::p_install(devtools, force = FALSE)
+devtools::load_all()
+
+#' The .R files in the R folder that we need to run this file are:
+#' - gen_choice_bimode: for generating response modes
+#' - estim_selection_prob: for estimating selection probabilities
+#' - estim_tot_seq: for estimating totals
+#' - estim_AV&TV: for estimating approximate and theoretical variances
+#' - estim_cov_12: Estimation of the covariance between the potential outcomes of two modes
+#' of response under homoscedasticity assumptions and linearity
+#' - imputation: for imputing counterfactuals, used in estim_AV&TV and estim_cov_12
+```
+
+```{r}
+# Load necessary libraries via pacman
+pacman::p_load(dplyr)       # Data manipulation
+options(dplyr.summarise.inform = FALSE)  # Suppress dplyr information messages
+pacman::p_load(tibble)      # For tibbles (enhanced data frames)
+pacman::p_load(tidyr)       # For tidy data manipulation
+pacman::p_load(glue)        # For building dynamic strings
+pacman::p_load(parallel)    # For parallel computing
+pacman::p_load(ggplot2)     # For visualization
+theme_set(theme_light())    # Sets a light theme for graphics
+pacman::p_load(progress)    # For displaying a progress bar
+
+library(purrr) # or library(tidyverse) for looping and data joining
+```
+
+
+# Part 1: Simulation Framework
+
+This section describes the simulation framework, including population generation, covariates, potential outcomes, and selection probabilities.
+
+## 1.1. Generation of Covariates (age and sex) from the French Age Pyramid
+
+```{r}
+# Function to generate covariates from the French age pyramid
+
+gen_covariates <- function(N) {
+  pyramid <- read.csv("./population_pyramid_FR_2022.csv", header = TRUE, dec = ".") %>%
+    mutate(sex = if_else(sex == "Man", 1L, 0L))  # encode Man=1, Woman=0
+
+  # Weighted sampling
+  groupUnits <- sample(seq_len(nrow(pyramid)), size = N, replace = TRUE, prob = pyramid$percentage)
+
+  # Final matrix: intercept, age, sex
+  Z <- tibble(
+    const = 1.0,
+    age   = pyramid$age[groupUnits],
+    sex   = pyramid$sex[groupUnits]
+  )
+
+  # Convert to numeric matrix
+  Z <- data.matrix(Z)
+  storage.mode(Z) <- "double"
+  Z
+}
+```
+
+# 1.2. Potential Outcomes
+
+This function generates potential outcomes taking into account three hypotheses about them.
+
+```{r}
+# Function to center a vector so that its sum equals a value N (This is not necessary since the mean of Y is equal to 1)
+center_sum_to_N <- function(Y, N) {
+  adjustment <- (sum(Y) - N) / length(Y)
+  return(Y - adjustment)
+}
+```
+
+```{r}
+#' @param Z vector of covariates
+#' @param beta1 and @param beta2 regression coefficients for Y1 and Y2
+#' @param sigma1 and @param sigma2 standard deviation, vector of standard deviations (if heteroscedasticity) or covariance matrix (if dependence)
+#' @param sigma12 covariance between the two modes, vector of covariance between the two modes for each unit (heteroscedasticity) or cross-covariance matrix between the two modes (dependence)
+#' @param rho correlation coefficient
+#' @param center_sum if TRUE, centers Y1 and Y2 so that their sums are exactly N
+
+gen_potential_outcomes <- function(Z,
+                                   beta1,
+                                   beta2 = NULL,
+                                   sigma1 = 1,
+                                   sigma2 = sigma1,
+                                   sigma12 = NULL,
+                                   rho = 1,
+                                   center_sum = FALSE
+                                   ) {
+  
+  N <- nrow(Z)
+  
+  # Calculate expectations
+  Y1exp <- as.vector(Z %*% beta1)
+  Y2exp <- as.vector(if (is.null(beta2)) Y1exp else Z %*% beta2)
+
+  # Helpers
+  is_scalar <- function(x) is.numeric(x) && length(x) == 1L
+  is_lenN   <- function(x) is.numeric(x) && length(x) == N
+  is_matN   <- function(x) is.matrix(x)  && all(dim(x) == c(N, N))
+
+  # Detect "matrix mode" (dependence between units)
+  matrix_mode <- is_matN(sigma1) || is_matN(sigma2) || is_matN(sigma12)
+
+  # Construct errors
+  if (matrix_mode) {
+    # --- DEPENDENCE BETWEEN UNITS MODE: N×N matrices ---
+    # Normalize inputs to N×N matrices
+    to_Sigma <- function(s, default = 0) {
+      if (is_matN(s)) {
+        s
+      } else if (is_lenN(s)) {
+        diag(s^2) # diagonal variance from standard deviations
+      } else if (is_scalar(s)) {
+        diag(rep(as.numeric(s)^2, N))
+      } else if (is.null(s)) {
+        diag(rep(default, N))
+      } else stop("sigma* must be scalar, vector of length N or N×N matrix.")
+    }
+
+    # sigma1 and sigma2 are standard deviations if scalar/vector; in matrices we assume variances/covariances
+    Sigma1 <- if (is_matN(sigma1)) sigma1 else to_Sigma(sigma1)
+    Sigma2 <- if (is_matN(sigma2)) sigma2 else to_Sigma(sigma2)
+
+    if (is.null(sigma12)) {
+      # If not provided: use rho to construct a diagonal cross-cov
+      # (no strong hypothesis on off-diagonal due to lack of info)
+      if (!is.numeric(rho)) stop("rho must be numeric if sigma12 is NULL in matrix mode.")
+      rho_vec <- if (length(rho) == 1L) rep(rho, N) else if (length(rho) == N) rho else stop("rho must be scalar or of length N.")
+      rho_vec <- pmin(pmax(rho_vec, -1), 1)
+      Sigma12 <- diag(rho_vec * sd1 * sd2)
+    } else if (is_matN(sigma12)) {
+      Sigma12 <- sigma12
+    } else if (is_lenN(sigma12)) {
+      # vector of covariances (diagonal only)
+      Sigma12 <- diag(as.numeric(sigma12))
+    } else if (is_scalar(sigma12)) {
+      # uniform diagonal covariance
+      Sigma12 <- diag(rep(as.numeric(sigma12), N))
+      # Implicit warning: unknown off-diagonal covariance => zeros
+    } else stop("sigma12 must be NULL, scalar, vector of length N or N×N matrix.")
+
+    # Joint covariance 2N × 2N
+    Sigma <- rbind(
+      cbind(Sigma1,  Sigma12),
+      cbind(t(Sigma12), Sigma2)
+    )
+
+    # Option: secure PSD (nearPD) if needed
+    # if (!isTRUE(all(eigen(Sigma, symmetric = TRUE, only.values = TRUE)$values >= -1e-8))) {
+    #   Sigma <- as.matrix(Matrix::nearPD(Sigma)$mat)
+    # }
+
+    eps <- mvtnorm::rmvnorm(n = 1L, mean = rep(0, 2L * N), sigma = Sigma)
+    e1 <- eps[1, seq_len(N)]
+    e2 <- eps[1, N + seq_len(N)]
+    
+  } else {
+    # --- INDEPENDENT BETWEEN UNITS MODE: homoscedasticity/heteroscedasticity ---
+    # Standard deviations per unit
+    
+    if (is_scalar(sigma1) && is_scalar(sigma2) && (is_scalar(sigma12) || is_scalar(rho))) {
+      # Homoscedastic case
+      
+      if (is.null(sigma12))
+        sigma12 <- rho * sigma1 * sigma2
+      
+      cov_matrix <- matrix(c(
+        sigma1^2,
+        sigma12,
+        sigma12,
+        sigma2^2
+      ), nrow = 2)
+    
+      errors <- mvtnorm::rmvnorm(n = N, mean = c(0, 0), sigma = cov_matrix)
+      e1 <- errors[, 1]
+      e2 <- errors[, 2]
+    
+    } else {
+      # Heteroscedastic case: block-diagonal
+      
+      sd1 <- if (is_scalar(sigma1)) rep(sigma1, N) else if (is_lenN(sigma1)) sigma1 else stop("sigma1 must be scalar or of length N.")
+      sd2 <- if (is_scalar(sigma2)) rep(sigma2, N) else if (is_lenN(sigma2)) sigma2 else stop("sigma1 must be scalar or of length N.")
+  
+      # If sigma12 is provided, use it as covariance
+      if (!is.null(sigma12)) {
+        cov12 <- if (is_scalar(sigma12)) rep(sigma12, N) else if (is_lenN(sigma12)) sigma12 else stop("In independent mode, sigma12 must be NULL, scalar or vector of length N.")
+      } else {
+        rho_vec <- if (is_scalar(rho)) rep(rho, N) else if (is_lenN(rho)) rho else stop("rho must be scalar or of length N.")
+        cov12 <- rho_vec * sd1 * sd2
+      }
+
+      # Construct block-diagonal covariance matrix
+      Sigma_blocks <- lapply(1:N, function(i) {
+        matrix(c(sd1[i]^2, cov12[i],
+                 cov12[i], sd2[i]^2), nrow = 2)
+      })
+      
+      # Sigma <- Matrix::bdiag(Sigma_blocks) |> as.matrix()
+      # 
+      # # Error generation
+      # eps <- mvtnorm::rmvnorm(1, mean = rep(0, 2 * N), sigma = Sigma)
+      # e1 <- eps[1, seq(1, 2 * N, by = 2)]
+      # e2 <- eps[1, seq(2, 2 * N, by = 2)]
+      
+      # Error generation by blocks (without global densification which can be memory intensive)
+      eps_list <- lapply(Sigma_blocks, function(S_block) {
+        S_dense <- as.matrix(S_block)  # local conversion, small size
+        mvtnorm::rmvnorm(1, mean = rep(0, nrow(S_dense)), sigma = S_dense)
+      })
+      
+      # Merge blocks
+      eps <- do.call(cbind, eps_list)
+      eps <- eps[1, ]  # final vector
+      
+      # Separate errors
+      e1 <- eps[seq(1, length(eps), by = 2)]
+      e2 <- eps[seq(2, length(eps), by = 2)]
+      
+    }
+  }
+  
+  Y1 <- Y1exp + e1
+  Y2 <- Y2exp + e2
+  
+  if (center_sum) {
+    # Center Y1 and Y2 so that their sums are exactly N
+    Y1 <- center_sum_to_N(Y1, N)
+    Y2 <- center_sum_to_N(Y2,N)
+  }
+
+  tibble::tibble(
+    Y1 = Y1,
+    Y2 = Y2
+  )
+}
+```
+
+## 1.3. Mode Selection Probabilities
+
+This section is crucial. Here we define the mechanism by which individuals decide whether or not to respond to the different modes of the survey. The report is based on three fundamental hypotheses concerning this mechanism, which we will make configurable so that we can test them.
+
+### Hypothesis 1: Unconfoundedness
+-   **Meaning**: The decision to respond is independent of potential outcomes, conditional on known covariates. Mathematically, `R ⊥ Y | X, S`. In other words, covariates `X` (age, sex, etc.) are sufficient to explain the propensity to respond; `Y` provides no additional information. This is the hypothesis that justifies using logistic regression on `X` to correct for non-response bias.
+
+ - **How to relax it (realistically)**: In the field, this hypothesis is violated not because the response directly depends on `Y` (a value no one knows in advance), but because it depends on another auxiliary variable A which is itself correlated with `Y`. We will introduce a direct dependence of the response probability on this variable. This simulates the case where, even with equal age and sex, people who would have a higher value of `A` are intrinsically more (or less) likely to respond. This is a case of **omitted variable**: the correction model on `X` alone is now misspecified.
+
+### Hypothesis 2: Individualism
+ - **Meaning**: The decision of each unit to respond is independent of the decision of other units. This is the hypothesis underlying the use of a standard `glm`, which assumes independent observations.
+
+ - **How to violate it**: We will simulate a **cluster effect** (or "interviewer effect"). The population is artificially grouped into clusters (e.g., geographic areas). All units within the same cluster share a common random effect that increases or decreases their response probability. These random effects are centered to avoid any global bias, while introducing intra-group dependence. Their decisions are therefore no longer independent.
+
+### Hypothesis 3: Probabilism
+ - **Meaning**: Each individual has a probability of responding strictly greater than 0 and less than 1 (`0 < p_k < 1`). There are no "certain" respondents or non-respondents.
+
+ - **How to violate it**: We will introduce a **deterministic** rule for a subgroup of the population. For example, we decree that all people over 85 years old **never** respond to mode 1 (`p1k = 0`).
+
+The following function integrates parameters to control these three violations.
+
+```{r}
+#' @param Z covariate matrix
+#' @param alpha logistic regression coefficients
+#' @param violate_unconfoundedness list with elements:
+#'  - is_active: boolean, TRUE to activate unconfoundedness violation
+#'  - A: vector of auxiliary variable A (must be provided if is_active = TRUE)
+#'  - delta: parameter controlling the strength of the violation (effect of A on the linear predictor)
+#'  @param violate_individualism list with elements:
+#'  - is_active: boolean, TRUE to relax the individualism hypothesis
+#'  - n_clusters: number of clusters
+#'  - sd_effect: standard deviation of cluster effects
+#'  @param violate_probabilism list with elements:
+#'  - is_active: boolean, TRUE to relax the probabilistic mechanism
+#'  - condition: character string representing the condition (e.g., "age > 85")
+#'  - value: probability value (0 or 1) for units satisfying the condition
+
+gen_selection_probabilities <- function(Z, alpha,
+                                       violate_unconfoundedness = list(is_active = FALSE, A = NULL, delta = 0.1),
+                                       violate_individualism = list(is_active = FALSE, n_clusters = 1000, sd_effect = 0.5),
+                                       violate_probabilism = list(is_active = FALSE, condition = "age > 85", value = 0)) {
+  
+  
+  N <- nrow(Z)
+  
+  # Calculate linear predictor
+  linear_predictor <- Z %*% alpha
+  
+  # UNCONFOUNDEDNESS VIOLATION
+  if (violate_unconfoundedness$is_active) {
+    # Add a term that directly depends on A
+    linear_predictor <- linear_predictor + violate_unconfoundedness$delta * violate_unconfoundedness$A
+  }
+  
+  # INDIVIDUALISM VIOLATION
+  if (violate_individualism$is_active) {
+    # Add a shared cluster effect
+    clusters <- sample(seq_len(violate_individualism$n_clusters),
+                       N,
+                       replace = TRUE)
+    
+    cluster_effects <- scale(
+      rnorm(violate_individualism$n_clusters,
+            0,
+            violate_individualism$sd_effect
+            ),
+      center = TRUE,
+      scale = FALSE) # We center the effects around zero, without changing their scale. This ensures their mean is exactly zero, so no global bias in the linear predictor.
+
+    linear_predictor <- linear_predictor + cluster_effects[clusters]
+  }
+
+  # Calculate probabilities
+  
+  p <- plogis(linear_predictor)
+  
+  # PROBABILISM VIOLATION
+  if (violate_probabilism$is_active) {
+    # Apply a deterministic rule after logistic calculation
+    rule_applies <- with(as.data.frame(Z), eval(str2lang(violate_probabilism$condition)))
+    p[rule_applies] <- violate_probabilism$value
+  }
+  
+  p
+  
+}
+```
+
+## 1.4. Sampling
+
+This function draws a sample of size n from N units, taking into account an informative or non-informative sampling plan.
+
+In practice, a sampling plan becomes informative when it uses **auxiliary variables**, let's call them `A`, which have two properties: - They are available in the sampling frame at the time of sampling. - They are strongly correlated with the variable of interest `Y`, even after accounting for covariates `X` that the analyst will use for weighting.
+
+The bias does not come from the fact that the plan depends on `A`, but from the fact that the analyst does not include `A` in their correction model (because they don't have it, or don't think to use it). This is a classic case of omitted variable bias.
+
+**Examples of auxiliary variables `A` that make a plan informative**: 
+ - **Income survey (`Y`)**: `A` could be housing type or postal code (available in the sampling frame). If expensive residential areas are oversampled, the plan becomes informative.
+ - **Health survey (`Y`)**: `A` could be the number of doctor visits in the previous year (administrative data). If heavy users of the health system are oversampled, the plan becomes informative.
+
+```{r}
+#' @param N vector of covariates
+#' @param n sample size
+#' @param A vector of auxiliary variable A (must be provided if the plan is informative)
+#' @param gamma0, @param gamma1 parameters controlling the strength of informativeness
+#' gamma1 > 0: units with high A are more likely to be eligible.
+#' gamma1 < 0: units with low A are more likely to be eligible.
+#' @return a vector of IDs of sampled units
+
+draw_sample <- function(N, n = ceiling(N / 10L), violate_non_informativeness = list(is_active = FALSE, A = NULL, gamma0 = -2, gamma1 = 0.2)) {
+  
+  # Non-informative plan
+  if (!isTRUE(violate_non_informativeness$is_active)) {
+    return(sample(seq_len(N), size = n, replace = FALSE))
+  }
+  
+  # Informative plan
+  
+  # Check gamma0 and gamma1 parameters
+  for (nm in c("gamma0","gamma1")) {
+    val <- violate_non_informativeness[[nm]]
+    if (!is.numeric(val) || length(val) != 1L || is.na(val)) {
+      stop(sprintf("'%s' must be a single non-NA number, found: %s",
+                   nm, typeof(val)))
+    }
+  }
+  
+  # Check variable A
+  A <- violate_non_informativeness$A
+  if (is.null(A) || !is.numeric(A) || length(A) != N) {
+    stop("A must be numeric and of length N for an informative plan.")
+  }
+  
+  selection_prob <- plogis(violate_non_informativeness$gamma0 + 
+                             violate_non_informativeness$gamma1 * A)
+  
+  # Weighted sampling
+  sample.int(N, size = n, replace = FALSE, prob = selection_prob)
+
+}
+```
+
+## 1.5. Sampling Probabilities (SAS)
+
+```{r}
+# First-order inclusion probabilities
+pi_SRS <- function(n, N){
+  pi <- rep(n / N, N)
+  pi
+}
+
+# Second-order inclusion probability matrix
+piMat_SRS <- function(n, N) {
+  pi_mat <- matrix(n * (n - 1L) / (N * (N - 1L)), nrow = N, ncol = N)
+  diag(pi_mat) <- n / N  # Marginal inclusion probability
+  pi_mat
+}
+```
+
+
+# Part 2: Estimator Calculation
+
+Functions for calculating selection probability and total estimations are already in the project packages.
+
+
+# Part 3: Monte Carlo Simulation
+
+This part orchestrates the entire process.
+
+## 3.1 Scenario Orchestrator
+
+**run_simulation_scenario** is the master function that executes `M` iterations for a given scenario. This function integrates all previous steps: population generation, sample drawing, response mode generation, probability calculation, total estimation, etc.
+
+It includes several functions, notably **check_almost_sure_equality** which verifies if two variables `Y1` and `Y2` are almost surely equal, by testing conditions on their expectations, variances, and covariances.
+
+```{r}
+# This function checks if two variables Y1 and Y2 are almost surely equal
+
+#' @param beta1, beta2 regression coefficients for Y1 and Y2
+#' @param sigma1, sigma2 standard deviation, vector of standard deviations (if heteroscedasticity) or covariance matrix (if dependence)
+#' @param sigma12 covariance between the two modes, vector of covariance between the two modes for each unit (heteroscedasticity) or cross-covariance matrix between the two modes (dependence)
+#' @param rho correlation coefficient
+#' @param tol tolerance for numerical comparison
+#' @param detail if TRUE, returns intermediate results
+
+check_almost_sure_equality <- function(beta1,
+                                       beta2,
+                                       sigma1,
+                                       sigma2,
+                                       sigma12 = NULL,
+                                       rho = NULL,
+                                       tol = 1e-8,
+                                       detail = FALSE) {
+  
+  # Expectation
+  mean_equal <- max(abs(beta1 - beta2)) < tol
+  
+  # Variance
+  var_equal <- all(dim(sigma1) == dim(sigma2)) &&
+               max(abs(sigma1 - sigma2)) < tol
+  
+  # Cross-covariance
+  if (!is.null(sigma12)) {
+    cov_equal <- all(dim(sigma12) == dim(sigma1)) &&
+                 max(abs(sigma12 - sigma1)) < tol
+  } else if (!is.null(rho)) {
+    # Scalar case
+    cov_equal <- abs(rho - 1) < tol
+  } else {
+    cov_equal <- FALSE
+  }
+  
+  # Result
+  if (detail)
+    list(
+      mean_equal = mean_equal,
+      var_equal = var_equal,
+      cov_equal = cov_equal,
+      almost_sure_equal = mean_equal && var_equal && cov_equal
+    )
+  else mean_equal && var_equal && cov_equal
+}
+```
+
+```{r}
+# This function detects violated hypotheses for potential outcomes Y1 and Y2
+
+#' @param beta1, beta2 regression coefficients for Y1 and Y2
+#' @param sigma1, sigma2 standard deviation, vector of standard deviations (if heteroscedasticity) or covariance matrix (if dependence)
+#' @param sigma12 covariance between the two modes, vector of covariance between the two modes for each unit (heteroscedasticity) or cross-covariance matrix between the two modes (dependence)
+
+detect_hypotheses_Y <- function(beta1, beta2, sigma1, sigma2, sigma12) {
+  
+  violated <- character(0)
+  
+  # --- Measurement effect: beta1 != beta2 ---
+  if (!is.null(beta2) && !isTRUE(all.equal(beta1, beta2))) {
+    violated <- c(violated, "Absence of measurement effect")
+  }
+  
+  # --- Heteroscedasticity: variances (diag) not all equal ---
+  get_diag <- function(x) {
+    if (is.null(x)) return(NULL)
+    if (is.numeric(x) && length(x) == 1L) return(rep(x^2, 1))
+    if (is.numeric(x) && length(x) > 1L && !is.matrix(x)) return(x^2)
+    if (is.matrix(x)) return(diag(x))
+    NULL
+  }
+  
+  diag1 <- get_diag(sigma1)
+  diag2 <- get_diag(sigma2)
+  if ((!is.null(diag1) && length(unique(diag1)) > 1) ||
+      (!is.null(diag2) && length(unique(diag2)) > 1)) {
+    violated <- c(violated, "Homoscedasticity")
+  }
+
+  # --- Dependence: off-diagonal ≠ 0 ---
+  has_offdiag <- function(m) {
+    if (is.matrix(m)) {
+      return(any(abs(m[lower.tri(m) | upper.tri(m)]) > .Machine$double.eps))
+    }
+    FALSE
+  }
+  
+  if (has_offdiag(sigma1) || has_offdiag(sigma2) || has_offdiag(sigma12)) {
+    violated <- c(violated, "Independence")
+  }
+  
+  violated
+}
+```
+
+```{r}
+# For simulation, this function intelligently chooses between sequential and parallel execution, depending on the workload size and available resources.
+
+#' @param task_fun function to execute for each iteration
+#' @param M total number of iterations
+#' @param threshold threshold below which to stay sequential
+#' @param max_cores maximum number of cores to use
+#' @param calcVariance boolean, TRUE if approximate variances are calculated (requires special scheduling)
+#' @param verbose boolean, TRUE to display information messages
+#' @param reorder boolean, TRUE to reorder results if interleaved (useful for reproducibility and performance)
+
+smart_parallel <- function(task_fun, M, threshold = 10L, max_cores = parallel::detectCores(logical = FALSE) - 1, calcVariance, verbose = TRUE, reorder = TRUE) {
+  # Detect available cores
+  available_cores <- parallel::detectCores(logical = FALSE)
+  
+  # Choose number of cores to use
+  nCores <- min(available_cores - 1, M, max_cores)
+  
+  # No parallelism on Windows (where mclapply is not available)
+  if(.Platform$OS.type == "windows") nCores <- 1
+  
+  # If M is small, stay sequential
+  if (M < threshold || nCores <= 1L) {
+    if (verbose) message("Sequential execution (M_total = ", M, ", nCores = ", nCores, ")")
+    results <- lapply(seq_len(M), task_fun)
+  } 
+  
+  else {
+    if (verbose) message("Parallel execution on ", nCores, " cores (M_total = ", M, ")")
+    
+    # "Interleaved" scheduling to ensure perfect distribution of heavy and light tasks between cores
+    if (calcVariance) {
+      M_half = M / 2L
+      # Create an order that alternates a heavy task and a light task
+      heavy_indices <- 1:M_half
+      light_indices <- (M_half + 1):M
+      # Interleave them: 1, M_half + 1, 2, M_half + 2, 3, M_half + 3, ...
+      interleaved_indices <- as.vector(rbind(heavy_indices, light_indices))
+    }
+    
+    indices <- if (calcVariance) interleaved_indices else seq_len(M)
+    
+    results <- parallel::mclapply(indices, task_fun, mc.cores = nCores)
+    
+    # Reorder results if interleaved
+    # NB: Reordering accelerates overall execution because do.call("rbind", results) is sensitive to the order and structure of objects. It also makes it easier and more efficient to check result reproducibility.
+    if(calcVariance && reorder) {
+      ordered_results <- vector("list", length = M)
+      ordered_results[indices] <- results
+      results <- ordered_results
+    }
+  }
+
+  return(results)
+}
+```
+
+```{r}
+# This function executes a Monte Carlo simulation for a given scenario
+
+#' @param Z covariate matrix
+#' @param beta1, beta2 regression coefficients for Y1 and Y2
+#' @param sigma1, sigma2 standard deviation, vector of standard deviations (if heteroscedasticity) or covariance matrix (if dependence)
+#' @param sigma12 covariance between the two modes, vector of covariance between the two modes for each unit (heteroscedasticity) or cross-covariance matrix between the two modes (dependence)
+#' @param rho correlation coefficient
+#' @param n sample size
+#' @param violate_non_informativeness list with elements:
+#' - is_active: boolean, TRUE to activate non-informativeness violation
+#' - A: vector of auxiliary variable A (must be provided if is_active = TRUE)
+#' - gamma0, gamma1: parameters controlling the strength of informativeness
+#' @param alpha1, alpha2 logistic regression coefficients for modes 1 and 2
+#' @param alphaa logistic regression coefficients for auxiliary mode A
+#' @param violate_unconfoundedness list with elements:
+#' - is_active: boolean, TRUE to activate unconfoundedness violation
+#' - A: vector of auxiliary variable A (must be provided if is_active = TRUE)
+#' - delta: parameter controlling the strength of the violation (effect of A on the linear predictor)
+#' @param violate_individualism list with elements:
+#' - is_active: boolean, TRUE to relax the individualism hypothesis
+#' - n_clusters: number of clusters
+#' - sd_effect: standard deviation of cluster effects
+#' @param violate_probabilism list with elements:
+#' - is_active: boolean, TRUE to relax the probabilistic mechanism
+#' - condition: character string representing the condition (e.g., "age > 85")
+#' - value: probability value (0 or 1) for units satisfying the condition
+#' @param phi vector of inclusion probabilities for auxiliary mode A
+#' @param calcVariance boolean, TRUE if approximate variances are calculated (requires special scheduling)
+#' @param M number of iterations
+#' @param seed main seed for reproducibility
+#' @param nCores number of cores to use for parallelism
+#' @param threshold threshold below which to stay sequential
+#' @param reorder boolean, TRUE to reorder results if interleaved (useful for reproducibility and performance)
+
+run_simulation_scenario <- function(Z,
+                                    beta1,
+                                    beta2 = NULL,
+                                    sigma1 = 1,
+                                    sigma2 = sigma1,
+                                    sigma12 = NULL,
+                                    rho = 1,
+                                    
+                                    n = ceiling(nrow(Z) / 10L),
+                                    violate_non_informativeness = list(is_active = FALSE, A = NULL, gamma0 = -2, gamma1 = 0.2),
+                                    
+                                    alpha1,
+                                    alpha2,
+                                    alphaa,
+                                    violate_unconfoundedness = list(is_active = FALSE, A = NULL, delta = 0.1),
+                                    violate_individualism = list(is_active = FALSE, n_clusters = 1000, sd_effect = 0.5),
+                                    violate_probabilism = list(is_active = FALSE, condition = "age > 85", value = 0),
+                                    
+                                    phi = rep(0.5, nrow(Z)),
+                                    
+                                    calcVariance = TRUE,
+                                    
+                                    M = 10^4L, seed = 123L,
+                                    nCores = parallel::detectCores(logical = FALSE) - 1,
+                                                                        threshold = 10L,
+                                    reorder = TRUE
+                                    ) {
+  
+  # Adjust M if approximate variances are calculated
+  if (calcVariance) {
+    M_total <- 2 * M
+    M_half <- M
+  }
+  else {
+    M_total <- M
+    M_half <- M / 2L
+  }
+  
+  # Initialize main seed
+  set.seed(seed)
+  
+  # Configure random number generator for parallelism
+  # L'Ecuyer-CMRG generator ensures statistical validity of parallel streams.
+  # But here it's only necessary if the per-iteration seeding system fails, which guarantees bit-by-bit reproducibility.
+  # sample.kind = "Rounding" ensures compatibility with R < 3.6, but with less rigorous draws than "Rejection".
+  RNGkind(kind = "L'Ecuyer-CMRG")
+  
+  # We use the main random number generator (RNG) to create a list of `M_total` seeds which are themselves high-quality random numbers. Each seed is a (quasi) independent draw from the immense space of possible integers.
+  iteration_seeds <- sample.int(.Machine$integer.max, size = M_total)
+  
+  # Population size
+  N <- nrow(Z) 
+  
+  # Identify violated hypotheses
+  hypothesis_violated <- character(0)
+  
+  hypothesis_violated <- c(hypothesis_violated,
+                           detect_hypotheses_Y(beta1, beta2, sigma1, sigma2, sigma12))
+  
+  if (violate_non_informativeness$is_active)
+    hypothesis_violated <- c(hypothesis_violated, "Non-informativeness")
+  if (violate_unconfoundedness$is_active)
+    hypothesis_violated <- c(hypothesis_violated, "Unconfoundedness")
+  if (violate_individualism$is_active)
+    hypothesis_violated <- c(hypothesis_violated, "Individualism")
+  if (violate_probabilism$is_active)
+    hypothesis_violated <- c(hypothesis_violated, "Probabilism")
+  
+  if (length(hypothesis_violated) == 0) hypothesis_violated <- "None"
+  
+  # Generate potential outcomes
+  Y <- gen_potential_outcomes(Z,
+                              beta1,
+                              beta2,
+                              sigma1,
+                              sigma2,
+                              sigma12,
+                              rho)
+  
+  Y1exp <- Z %*% beta1
+  Y2exp <- Z %*% beta2
+  
+  # Check for almost sure equality of Y1 and Y2
+  almost_sure_equality <- check_almost_sure_equality(beta1, beta2, sigma1, sigma2, sigma12, rho)
+  
+  # Generate an auxiliary variable A (modeled here as a noisy version of Y1) to relax the unconfoundedness and informativeness hypotheses
+  if (violate_non_informativeness$is_active && is.null(violate_non_informativeness$A)) {
+  violate_non_informativeness$A <- Y$Y1 + rnorm(N, 0, 1)
+  }
+  
+  if (violate_unconfoundedness$is_active && is.null(violate_unconfoundedness$A)) {
+    violate_unconfoundedness$A <- Y$Y1 + rnorm(N, 0, 1)
+  }
+
+  #----------------------- Illustration -------------
+  # If we want A to be correlated with Y1 but not explained by X
+  
+  # Step 1: Generate a component orthogonal to X
+  resid_Y1 <- residuals(lm(Y$Y1 ~ X))  # Part of Y1 not explained by X
+  
+  # Step 2: Construct A as a combination of this component + noise
+  A <- resid_Y1 + rnorm(N, mean = 0, sd = 1)
+  
+  A <- gamma * resid_Y1 + sqrt(1 - gamma^2) * rnorm(N)
+  
+  # More controlled variant (with strength parameter)
+  A <- gamma * resid_Y1 + sqrt(1 - gamma^2) * rnorm(N)
+  
+  # The gamma parameter, between 0 and 1, controls the strength of informativeness.
+  # The closer gamma is to 1, the more A is aligned with the unexplained part of Y1, and thus the more informative the design.
+  #------------------------------------
+  
+  # Generate selection probabilities
+  p1 <- gen_selection_probabilities(Z,
+                                   alpha1,
+                                   violate_unconfoundedness,
+                                   violate_individualism,
+                                   violate_probabilism)
+  
+  p2 <- gen_selection_probabilities(Z,
+                                   alpha2,
+                                   violate_unconfoundedness,
+                                   violate_individualism)
+  
+  # calculate pa if Y1 = Y2 almost certainly
+  if (almost_sure_equality){
+    
+    # Optimization by Newton's descent of global model parameters
+    it <- 0L
+    # Newton's descent loop (max 50 iterations)
+    while (it < 50L) {
+      it <- it + 1L
+      alphaa <- alphaa - solve(hessian_logit_a(alphaa, Z, p1, p2)) %*% score_logit_a(alphaa, Z, p1, p2)
+    }
+    
+    # Clean up
+    rm(it)
+    
+    # Convert to simple vector
+    alphaa <- as.vector(alphaa)
+    
+    pa <- gen_selection_probabilities(Z,
+                                     alphaa,
+                                     violate_unconfoundedness,
+                                     violate_individualism)
+  }
+  
+  # Generate inclusion probabilities
+  pi <- pi_SRS(n, N)
+  pi_mat <- piMat_SRS(n, N)
+  
+  # Progress bar
+  pb <- progress_bar$new(
+    format = "[:bar] :percent | ETA: :eta",
+    total = M_total, clear = FALSE, width = 80)
+  
+  # Function for a single simulation iteration with a specific seed
+  mono_sim <- function(iter_index) {
+    
+    set.seed(iteration_seeds[iter_index])
+    
+    pb$tick() # Update progress bar
+    
+    # 1. Sample drawing
+    selectedSample <- draw_sample(N, n, violate_non_informativeness)
+    I <- logical(N)
+    I[selectedSample] <- TRUE
+    rm(selectedSample)
+    
+    # 2. Mode assignment and mask creation
+    
+    # Generate response modes (bimodal)
+    dataModes <- gen_choice_bimode(I, p1, p2, Z)
+    modes <- dataModes$mode
+    rm(dataModes)
+    
+    # Create masks for groups Sr and Smr
+    maskSr <- modes == "m1"
+    maskSmr <- modes == "m2"
+    
+    # If Y1 = Y2 a.s. create a mask for group Sa
+    if(almost_sure_equality){
+      
+      Ra <- runif(n = N) <= pa
+      maskSa <- I & Ra
+      # "r" if unit k answered by any mode
+      answers <- if_else(maskSa, "r", "nr")
+    }
+    
+    # 3. Generate potential outcomes Y1 and Y2 (if Y1 or Y2 is non-deterministic)
+    if (any(sigma1 != 0) || any(sigma2 != 0)) {
+      Y <- gen_potential_outcomes(Z,
+                              beta1,
+                              beta2,
+                              sigma1,
+                              sigma2,
+                              sigma12,
+                              rho)
+      
+      # If Y1 = Y2 a.s.
+      if (almost_sure_equality)
+         Y$Y2 <- Y$Y1
+    }
+    
+    # 4. Create vector of observed outcomes
+    Yobs <- rep(NA_real_, N)
+    Yobs[maskSr] <- Y$Y1[maskSr]
+    Yobs[maskSmr] <- Y$Y2[maskSmr]
+    names(Yobs) <- paste0("yobs", seq_len(N))
+    
+    # If Y1 = Y2 a.s.
+    if(almost_sure_equality){
+      YobsEq <- rep(NA_real_, N)
+      YobsEq[maskSa] <- Y$Y1[maskSa]
+    }
+    
+    # 5. Estimate conditional response probabilities
+    # (For calculating estimators with estimated probabilities)
+    
+    # Estimate p1k and p2k (sequential logistic)
+      
+    estimProbsData <-
+      MMsampling::estim_response_prob_sequential(I, Z,
+                                                 modes,
+                                                 c("m1", "m2"),
+                                                 chosenOnly = FALSE)
+    
+    estimp1 <- estimProbsData$conditional[, "m1"]
+    estimp2 <- estimProbsData$conditional[, "m2"]
+    
+    # If Y1 = Y2 a.s. estimate pak (global logistic)
+    if (almost_sure_equality){
+      # With estimated probabilities
+      dataEstimpa <- cbind(response = as.integer(maskSa), Z) %>% as.data.frame()
+      model <- glm(response ~ Z, data = dataEstimpa, family = binomial, subset = I)
+      estimpa <- predict(model, newdata = as.data.frame(Z), type = "response")
+      rm(dataEstimpa, model)
+    }
+    else
+      estimpa <- NA_real_
+    
+    # 6. Calculate total estimators
+    
+    # 6.1. Calculate total estimators with true probabilities
+    
+    # Estimator for total of Y1 (t1)
+    tot1TW <- estim_tot_m1(Yobs, modes, pi, p1)
+    
+    # Estimator for total of Y2 (t2)
+    tot2TW <- estim_tot_m2(Yobs, modes, pi, estimp1, p2)
+    
+    # Combined estimator (t_phi)
+    totPhiTW <- estim_tot_phi_y(Yobs, modes, pi, p1, p2, phi)
+        
+    # Combined estimator (t_phi): case phi = Sr / Sa
+    phiSize <- rep(sum(maskSr) / (sum(maskSr) + sum(maskSmr)), N)
+    totPhiSizeTW <- estim_tot_phi_y(Yobs, modes, pi, p1, p2, phiSize)
+    
+    # If Y1 = Y2 a.s.
+    if(almost_sure_equality){
+      totNop1TW <- estim_tot_0_no_p1(Yobs, modes, pi, p2)
+      totaTW <- estim_tot_a(YobsEq, answers, pi, pa)
+    }
+    else
+      totNop1TW <-
+      totaTW <- NA_real_
+    
+    # 6.2. Calculate total estimators with estimated probabilities
+    
+    # Estimator for total of Y1 (t1)
+    tot1EW <- estim_tot_m1(Yobs, modes, pi, estimp1)
+    
+    # Estimator for total of Y2 (t2)
+    tot2EW <- estim_tot_m2(Yobs, modes, pi, estimp1, estimp2)
+    
+    # Combined estimator (t_phi)
+    totPhiEW <- estim_tot_phi_y(Yobs, modes, pi, estimp1, estimp2, phi)
+        
+    # Combined estimator (t_phi): case phi = Sr / Sa
+    totPhiSizeEW <- estim_tot_phi_y(Yobs, modes, pi, estimp1, estimp2, phiSize)
+    
+    # If Y1 = Y2 a.s.
+    if(almost_sure_equality){
+      totNop1EW <- estim_tot_0_no_p1(Yobs, modes, pi, estimp2)
+      totaEW <- estim_tot_a(YobsEq, answers, pi, estimpa)
+    }
+    else
+      totNop1EW <-
+      totaEW <- NA_real_
+    
+    # 7. Calculate approximate variance estimators on the first half
+    
+    if (calcVariance && iter_index <= M_half)
+    {
+      # If we have `sigma1` = 0 we consider the deterministic case
+      # (apprVar1)
+      if (all(sigma1 == 0.0))
+        estimsd1 <- 0.0
+      else
+        estimsd1 <- summary.lm(lm(Yobs ~ Z, subset = maskSr))$sigma
+      
+      # If we have `sigma2` = 0 we consider the deterministic case
+      # (apprVar2)
+      if (all(sigma2 == 0.0))
+        estimsd2 <- 0.0
+      else
+        estimsd2 <- summary.lm(lm(Yobs ~ Z, subset = maskSmr))$sigma
+      
+      # If `sigma1` and `sigma2` are equal to zero, we consider the deterministic case
+      # (apprVara)
+      if(almost_sure_equality)
+      {
+        if (all(sigma1 == 0.0) && all(sigma2 == 0.0))
+          estimsd <- 0.0
+        else
+          estimsd <- summary.lm(lm(YobsEq ~ Z, subset = maskSa))$sigma
+      }
+      
+      # If `sigma1` and `sigma2` are equal to zero, we consider the deterministic case
+      # (apprVarPhiEW, apprVarPhiSizeEW, apprVarNop1EW)
+      if (all(sigma1 == 0) && all(sigma2 == 0))
+        estimcov12 <- 0.0
+      else
+      {
+        estimcov12 <-
+          estim_cov_12(Yobs = Yobs, modes = modes, 
+                   sd1 = estimsd1, sd2 = estimsd2, X = Z, clamp = FALSE)
+      }
+      
+      # 7.1. Calculate approximate variance estimators with true probabilities
+      
+      apprVar1TW <-
+        estim_AV_seq_m1(Yobs,
+                        modes,
+                        pi_mat,
+                        p1,
+                        estimsd1,
+                        correcEW1 = FALSE,
+                        I = I,
+                        Z = Z,
+                        covarp = NULL)
+      
+      apprVar2TW <-
+        estim_AV_seq_m2(Yobs,
+                        modes,
+                        pi_mat,
+                        p1,
+                        p2,
+                        estimsd2,
+                        correcEW1 = FALSE,
+                        correcEW2 = FALSE,
+                        I = I,
+                        Z = Z,
+                        covarp = NULL)
+      
+      apprVarPhiTW <- 
+        estim_AV_seq_m1_m2(Yobs,
+                           modes,
+                           pi_mat,
+                           p1,
+                           p2,
+                           estimsd1,
+                           estimsd2,
+                           estimcov12,
+                           rho = NULL,
+                           phi,
+                           eqPotOut = almost_sure_equality,
+                           correcEW1 = FALSE,
+                           correcEW2 = FALSE,
+                           I = I,
+                           Z = Z,
+                           covarp = NULL)
+      
+      apprVarPhiSizeTW <- 
+        estim_AV_seq_m1_m2(Yobs,
+                           modes,
+                           pi_mat,
+                           p1,
+                           p2,
+                           estimsd1,
+                           estimsd2,
+                           estimcov12,
+                           rho = NULL,
+                           phiSize,
+                           eqPotOut = almost_sure_equality,
+                           correcEW1 = FALSE,
+                           correcEW2 = FALSE,
+                           I = I,
+                           Z = Z,
+                           covarp = NULL)
+      
+      # If Y1 = Y2 a.s.
+      if(almost_sure_equality)
+      {
+        apprVarNop1TW <- 
+          estim_AV_as_eq_no_p1(Yobs,
+                               modes,
+                               pi_mat,
+                               p2,
+                               sigma1, # Variance estimated with sd1 only
+                               correcEW2 = FALSE,
+                               I = I,
+                               Z = Z,
+                               covarp = NULL)
+        
+        # apprVarNop1TW <- 
+        #   estim_AV_seq_m1_m2(Yobs,
+        #                      modes,
+        #                      pi_mat,
+        #                      p1,
+        #                      p2,
+        #                      estimsd1,
+        #                      estimsd2,
+        #                      estimcov12,
+        #                      rho = NULL,
+        #                      phi = p1,
+        #                      eqPotOut = almost_sure_equality,
+        #                      correcEW1 = FALSE,
+        #                      correcEW2 = FALSE)
+        
+        
+        apprVaraTW <-
+          estim_AV_seq_a(YobsEq,
+                         answers,
+                         pi_mat,
+                         pa,
+                         estimsd,
+                         correcEW = FALSE,
+                         I = I,
+                         Z = Z,
+                         covarp = NULL)
+      }
+      
+      else
+        apprVarNop1TW <- 
+          apprVaraTW <- NA_real_
+      
+      # 7.2. Calculate approximate variance estimators with estimated probabilities
+      
+      apprVar1EW <-
+        estim_AV_seq_m1(Yobs,
+                        modes,
+                        pi_mat,
+                        estimp1,
+                        estimsd1,
+                        correcEW1 = TRUE,
+                        I = I,
+                        Z = Z,
+                        covarp = NULL)
+      
+      apprVar2EW <-
+        estim_AV_seq_m2(Yobs,
+                        modes,
+                        pi_mat,
+                        estimp1,
+                        estimp2,
+                        estimsd2,
+                        correcEW1 = TRUE,
+                        correcEW2 = TRUE,
+                        I = I,
+                        Z = Z,
+                        covarp = NULL)
+      
+      apprVarPhiEW <- 
+        estim_AV_seq_m1_m2(Yobs,
+                           modes,
+                           pi_mat,
+                           estimp1,
+                           estimp2,
+                           estimsd1,
+                           estimsd2,
+                           estimcov12,
+                           rho = NULL,
+                           phi,
+                           eqPotOut = almost_sure_equality,
+                           correcEW1 = TRUE,
+                           correcEW2 = TRUE,
+                           I,
+                           Z,
+                           covarp = NULL)
+      
+      apprVarPhiSizeEW <- 
+        estim_AV_seq_m1_m2(Yobs,
+                           modes,
+                           pi_mat,
+                           estimp1,
+                           estimp2,
+                           estimsd1,
+                           estimsd2,
+                           estimcov12,
+                           rho = NULL,
+                           phiSize,
+                           eqPotOut = almost_sure_equality,
+                           correcEW1 = TRUE,
+                           correcEW2 = TRUE,
+                           I,
+                           Z,
+                           covarp = NULL)
+    
+      # If Y1 = Y2 a.s.
+      if(almost_sure_equality)
+      {
+        apprVarNop1EW <- 
+          estim_AV_as_eq_no_p1(Yobs,
+                               modes,
+                               pi_mat,
+                               p2,
+                               sigma1, # Variance estimated with sd1 only
+                               correcEW2 = TRUE,
+                               I,
+                               Z,
+                               covarp = NULL)
+        
+        apprVaraEW <-
+          estim_AV_seq_a(YobsEq,
+                         answers,
+                         pi_mat,
+                         estimpa,
+                         estimsd,
+                         correcEW = TRUE,
+                         I = I,
+                         Z = Z,
+                         covarp = NULL)
+      }
+      else
+        apprVarNop1EW <- 
+          apprVaraEW <- NA_real_
+      
+    }
+    
+    else
+    {
+      apprVar1TW <-
+        apprVar2TW <- 
+          apprVarPhiTW <-
+            apprVarPhiSizeTW <-
+              apprVarNop1TW <- 
+                apprVaraTW  <- NA_real_
+      
+      apprVar1EW <-
+        apprVar2EW <-
+          apprVarPhiEW <-
+            apprVarPhiSizeEW <-
+              apprVarNop1EW <-
+                apprVaraEW <- NA_real_
+    }
+    
+    
+    df <- tibble(estimator = c("tot1TW", "tot1EW", 
+                         "tot2TW", "tot2EW",
+                         "totphiTW", "totphiEW",
+                         "totphiSizeTW", "totphiSizeEW",
+                         "totNop1TW", "totNop1EW",
+                         "totaTW", "totaEW"),
+           sample = rep(c("Sr.", "Smr", "Sa", "Sa", "Sa", "Sa"), each = 2L),
+           mechanism = rep(c("sequential_logistic", "sequential_logistic", 
+                             "sequential_logistic", "sequential_logistic",
+                             "sequential_logistic", "global_logistic"),
+                           each = 2L),
+           estimand = rep(c("t_1", "t_2", "t_phiy", "t_phiSizey", "t_nop1y", "t_ay"), each = 2L),
+           estimation = c(tot1TW, tot1EW, 
+                          tot2TW, tot2EW,
+                          totPhiTW, totPhiEW,
+                          totPhiSizeTW, totPhiSizeEW,
+                          totNop1TW, totNop1EW, 
+                          totaTW, totaEW),
+           apprVar = c(apprVar1TW, apprVar1EW, 
+                       apprVar2TW, apprVar2EW,
+                       apprVarPhiTW, apprVarPhiEW,
+                       apprVarPhiSizeTW, apprVarPhiSizeEW,
+                       apprVarNop1TW, apprVarNop1EW,
+                       apprVaraTW, apprVaraEW)
+           ) %>% 
+      mutate(weights = rep_len(c("true", "estimated"), length.out = n()),.after = "sample")
+    
+    # Add a column to identify iterations with approximate variance calculation
+    if (calcVariance) df <- df %>% mutate(subset = if_else(iter_index <= M_half, 1L, 2L))
+    
+    # Iteration result
+    df
+    
+  }
+  
+  # Execute M simulations in parallel or sequentially depending on workload size and available resources. This function ensures a perfect distribution of heavy and light tasks.
+  results <- smart_parallel(function(i) mono_sim(i), M = M_total, max_cores = nCores, calcVariance = calcVariance, threshold = threshold, reorder = reorder)
+  
+  # Combine results
+  results <- do.call("rbind", results)
+  
+  # Calculate theoretical variance estimators
+  
+  trueVar1TW <- var_expansion_m1(Y1exp, pi_mat, p1, sigma1)
+
+  trueVar2TW <- var_expansion_m2(Y1exp, pi_mat, p1, p2, sigma2)
+
+  trueVarPhi <- var_expansion_m1_m2(Y1exp, Y2exp,
+                                    pi_mat,
+                                    p1, p2,
+                                    sigma1, sigma2, sigma12, rho, phi)
+  
+  # If Y1 = Y2 a.s.
+  if(almost_sure_equality)
+  {
+    trueVarNop1 <- var_expansion_m1_m2(Y1exp, Y2exp,
+                                     pi_mat,
+                                     p1, p2,
+                                     sigma1, sigma2, sigma12, rho, p1)
+    
+    # trueVarNop1 <- var_expansion_as_eq_no_p1(Yexp, pi_mat, p1, p2, sigma1)
+    
+    trueVaraTW <- var_expansion_a(Y1exp, pi_mat, pa, sigma1)
+  }
+  else
+    trueVarNop1 <-
+      trueVaraTW <- NA_real_
+
+
+
+  trueVar <- rep.int(c(trueVar1TW, NA_real_,
+                       trueVar2TW, NA_real_,
+                       trueVarPhi, NA_real_,
+                       NA_real_, NA_real_,
+                       trueVarNop1, NA_real_,
+                       trueVaraTW, NA_real_
+                       ),
+                     times = M_total)
+  
+  # Finalize results  
+  results <- results %>% 
+  mutate(expEstimand = sum(Y1exp), .after = "estimand") %>% 
+  mutate(trueVar = trueVar, .after = "apprVar") %>% 
+  filter(!is.na(estimation))
+  
+  # Result
+  list(
+    results = results,
+    hypothesis_violated = hypothesis_violated
+  )
+}
+```
+
+## 3.2. General Configuration
+
+```{r}
+N = 10000   # Population size
+n = 16 / 100 * N    # Sample size
+M = 2500    # Number of simulations (Start with a small value like 100 to test it)
+
+# Parallelization: Maximum number of cores to use
+# NB: No parallelization on Windows (where mclapply() does not work). Parallelization is automatic in run_simulation_scenario() via smart_parallel().
+nCores <-  40L
+
+# Fix the random generator to ensure reproducibility
+RNGkind(kind = "L'Ecuyer-CMRG")
+set.seed(145L)
+
+# Generate covariates
+Z <- gen_covariates(N)
+
+# Define the vector used to generate the expectation of potential outcomes Y1
+beta1 <- c(0.0, -0.1, 4.0)
+
+# Adjust the constant term (beta1[1]) so that the mean of the conditional expectations of potential outcomes equals 1. This normalizes the simulated results.
+beta1[1L] <- 1.0 - mean(Z %*% beta1)
+
+# Define standard deviations and correlation to generate potential outcome errors
+sigma1 <- 1.0  # Standard deviation for mode 1
+sigma2 <- sigma1  # Standard deviation for mode 2 (ideally, assumed equal for simplicity)
+rho <- 1  # Errors of both modes are perfectly correlated
+
+# Weights for the combined estimator t_phi
+constPhi <- 0.5
+phi <- rep(constPhi, N)
+
+# Coefficients for logistic selection models
+alpha1 <- c(0.55, -0.015, -0.4)  # For mode m1 (Web)
+alpha2 <- c(1.0, -0.01, -0.3)    # For mode m2 (Phone)
+```
+
+### Coefficients for the Global Logistic Model
+
+The global logistic model is adjusted to best approximate the response probabilities of the sequential protocol. Thus, the functions `score_logit_a` and `hessian_logit_a` used to calculate the gradient and Hessian matrix, respectively, of the global logistic model. These two functions are used in a Newton-Raphson descent for optimizing the parameters of the global model.
+
+```{r}
+# Initialize parameter vector
+alphaa <- c(+1.3, -0.01, -0.35)
+
+# Score function (gradient)
+score_logit_a <- function(alphaa, Z, p1, p2) {
+  paPrime <- p1 + (1.0 - p1) * p2  # Sequential probability
+  pa <- plogis(Z %*% alphaa)        # Probability estimated by the global model
+  pabar <- 1.0 - pa
+  2.0 * t(Z) %*% (pa * pabar * (pa - paPrime))  # Gradient
+}
+
+# Hessian function (matrix of second derivatives)
+hessian_logit_a <- function(alphaa, Z, p1, p2) {
+  paPrime <- p1 + (1.0 - p1) * p2
+  pa <- plogis(Z %*% alphaa)
+  pabar <- 1.0 - pa
+
+  # Calculate full Hessian
+  2.0 * diag(pa * pabar^2L * (pa - paPrime)) * t(Z) %*% Z + 
+    2.0 * diag(pa^2L * pabar * (pa - paPrime)) * t(Z) %*% Z +
+      2.0 * diag(pa^2L * pabar^2L) * t(Z) %*% Z
+}
+```
+
+### Measurement Effect
+
+In case of a measurement effect, a second parameter `beta2` is considered for calculating the expectation of potential outcomes `Y2`. As for beta, the constant term of `beta2` can also be adjusted so that the mean of the conditional expectation of `Y2k` equals 1.
+
+```{r}
+# Define the vector used to generate the expectation of potential outcomes Y2
+beta2 <- c(0.0, -0.3, 4.0)
+
+# Adjust the constant term (beta2[1]) so that the mean of expectations equals 1
+beta2[1L] <- 1.0 - mean(Z %*% beta2)
+```
+
+### Individual Heteroscedasticity
+
+Instead of passing `sigma1` and `sigma2` as scalars (single values), they are passed as vectors of size `N` (a different value for each individual). The same applies to covariance, if needed.
+ - `sigma1_k^2` is the variance of the potential outcome under mode 1 for individual (`k`)
+ - `sigma2_k^2` is the same for mode 2 
+ - `sigma12_k` is the potential covariance between the two modes for individual (`k`) (often 0 unless advanced modeling)
+
+```{r}
+# Assume generated heteroscedasticity:
+sigma1_het <- sqrt(1 + Z[,2]^2)    # variance that increases with age
+sigma2_het <- sqrt(2 + 0.5*Z[,2])  # another dependence
+sigma12_het <- rep(0, N)          # no individual covariance
+
+# We can also generate random variances and covariances
+# sigma1_het <- rnorm(N, mean = 1.0, sd = 0.2)
+# sigma2_het <- rnorm(N, mean = 1.0, sd = 0.2)
+# sigma12_het <- rnorm(N, mean = 0.0, sd = 0.1)
+```
+
+### Dependence of Potential Outcomes
+
+ - `sigma1`: covariance matrix of potential outcomes for mode 1, so \sigma\*{kl}\^{1} =\* \operatorname{cov}(Y{1,k}, Y\_{1,l})
+ - `sigma2`: same for mode 2.
+ - `sigma12`: cross-covariance matrix between modes,
+    \begin{tcolorbox}[colback=mybrown!10!white, colframe=mybrown!80!black, boxrule=0.5mm]
+     $$\sigma_{kl}^{12} = \operatorname{cov}(Y_{1,k}, Y_{2,l})$$
+     \end{tcolorbox}
+
+```{r}
+# For this scenario (dependence of potential outcomes), the covariance matrices `sigma1`, `sigma2`, and `sigma12` are of size N x N, which can make the simulation very long for large N and M values. To limit calculation time, a reduced set of parameters (N, n, M) is used.
+
+N_dep = N / 10
+n_dep = 16 / 100 * N_dep
+M_dep = M / 10
+
+RNGkind(kind = "L'Ecuyer-CMRG")
+set.seed(145L)
+Z_dep <- gen_covariates(N_dep)
+
+# Number of groups or clusters
+G <- 20
+
+# Random assignment of individuals to groups (e.g., families, geographic areas)
+groupes <- sample(1:G, N_dep, replace = TRUE)
+
+# Individual variance for each unit (can depend on covariates)
+sd1 <- 2 # Common standard deviation for mode 1
+sd2 <- 3 # Common standard deviation for mode 2
+
+# Intra-group covariance (dependence within the group, 0.5 for example)
+cov_intra_group1 <- 0.5
+cov_intra_group2 <- 0.8
+cov_intra_group12 <- 0.3
+
+# Generate Sigma1 matrix (covariances for Y1)
+sigma1_dep <- matrix(0, nrow=N_dep, ncol=N_dep)
+for (g in 1:G) {
+  idx <- which(groupes == g)
+  # Off-diagonal intra-group covariance
+  sigma1_dep[idx, idx] <- cov_intra_group1
+}
+# Diagonal = individual variance
+diag(sigma1_dep) <- sd1^2
+
+# Generate Sigma2 matrix (covariances for Y2)
+sigma2_dep <- matrix(0, nrow=N_dep, ncol=N_dep)
+for (g in 1:G) {
+  idx <- which(groupes == g)
+  sigma2_dep[idx, idx] <- cov_intra_group2
+}
+diag(sigma2_dep) <- sd2^2
+
+# Generate Sigma12 matrix (cross-covariances between Y1 and Y2)
+sigma12_dep <- matrix(0, nrow=N_dep, ncol=N_dep)
+for (g in 1:G) {
+  idx <- which(groupes == g)
+  sigma12_dep[idx, idx] <- cov_intra_group12
+}
+# Diagonal = intra-individual covariance between Y1 and Y2
+diag(sigma12_dep) <- 0.6 * sd1 * sd2      # 0.6 is the intra-individual correlation coefficient
+```
+
+### Informativeness of the Sampling Plan
+
+To relax the assumption of non-informativeness of the sampling plan, we will simulate an informative plan based on an auxiliary variable `A`. This variable represents the imperfect information available to the survey designer at the time of sampling.
+
+We model it as a noisy version of the potential outcome `Y1`. `A <- Y1 + rnorm(N, 0, aux_noise_sd = 1)`
+
+```{r}
+# Retrieve default values
+violate_non_informativeness <- lapply(
+  formals(draw_sample)$violate_non_informativeness,
+  eval
+)
+```
+
+### Violation of Response Mechanism Hypotheses
+
+The assumptions of unconfoundedness, individualism, and probabilism can be violated by adjusting the following parameters. By default, they are disabled.
+
+We use the same auxiliary variable `A` to relax the unconfoundedness hypothesis, but it can be modified for each hypothesis if necessary.
+
+```{r}
+# Retrieve default values
+violate_unconfoundedness <- lapply(
+  formals(gen_selection_probabilities)$violate_unconfoundedness,
+  eval)
+violate_individualism <- lapply(
+  formals(gen_selection_probabilities)$violate_individualism,
+  eval)
+violate_probabilism <- lapply(
+  formals(gen_selection_probabilities)$violate_probabilism,
+  eval)
+```
+
+## 3.3. Parameter Grid to Test and Simulation Execution
+
+For each scenario, the `run_simulation_scenario()` function is executed with the corresponding parameters. The results are stored in a list, then combined into a single data frame at the end.
+
+For each scenario, execution time is also measured to evaluate performance.
+
+To test the code, we can start with a reduced number of simulations (`M = 20` et `M_dep` = M/2), a smaller population size (`N` = 1000) and, consequently, a smaller number of clusters to relax the individualistic mechanism (`n_clusters` = 100).
+
+```{r}
+# Parameter grid to test
+param_grid <- tribble(
+   ~beta2, ~sigma1, ~sigma2, ~sigma12, ~rho, ~violate_non_informativeness, ~violate_unconfoundedness, ~violate_individualism, ~violate_probabilism, ~N, ~n, ~M, ~Z,
+  beta1, sigma1, sigma2, NULL, rho, FALSE, FALSE, FALSE, FALSE, N, n, M, Z,
+  beta2, sigma1, sigma2, NULL, rho, FALSE, FALSE, FALSE, FALSE, N, n, M, Z,
+  beta1, sigma1_het, sigma2_het, sigma12_het, NULL, FALSE, FALSE, FALSE, FALSE, N, n, M, Z,
+  beta1, sigma2_dep, sigma2_dep, sigma12_dep, NULL, FALSE, FALSE, FALSE, FALSE, N_dep, n_dep, M_dep, Z_dep,
+  beta1, sigma1, sigma2, NULL, rho, TRUE, FALSE, FALSE, FALSE, N, n, M, Z,
+  beta1, sigma1, sigma2, NULL, rho, FALSE, TRUE, FALSE, FALSE, N, n, M, Z,
+  beta1, sigma1, sigma2, NULL, rho, FALSE, FALSE, TRUE, FALSE, N, n, M, Z,
+  beta1, sigma1, sigma2, NULL, rho, FALSE, FALSE, FALSE, TRUE, N, n, M, Z
+)
+
+# Initialization of objects to store results
+results_list <- list()
+timing_log <- list()
+
+# Loop through each scenario in the grid
+for(i in 1:nrow(param_grid)) {
+  
+  params <- param_grid[i, ]
+
+  violate_non_informativeness$is_active <- params$violate_non_informativeness[[1]]
+  violate_unconfoundedness$is_active <- params$violate_unconfoundedness[[1]]
+  violate_individualism$is_active <- params$violate_individualism[[1]]
+  violate_probabilism$is_active <- params$violate_probabilism[[1]]
+  
+  cat(paste0("\nLaunching scenario: ", i, "\n"))
+  
+  # Measure execution time
+  time_taken <- system.time({
+    sim_results <-
+      run_simulation_scenario(Z = params$Z[[1]],
+                              beta1 = beta1,
+                              beta2 = params$beta2[[1]],
+                              sigma1 = params$sigma1[[1]],
+                              sigma2 = params$sigma2[[1]],
+                              sigma12 = params$sigma12[[1]],
+                              rho = params$rho[[1]],
+                              
+                              n = params$n[[1]],
+                              violate_non_informativeness = violate_non_informativeness,
+                              
+                              alpha1 = alpha1,
+                              alpha2 = alpha2,
+                              alphaa = alphaa,
+                              violate_unconfoundedness = violate_unconfoundedness,
+                              violate_individualism = violate_individualism,
+                              violate_probabilism = violate_probabilism,
+                              
+                              calcVariance = TRUE,
+                              
+                              M = params$M[[1]],
+                              nCores = nCores)
+  
+    # Launch simulation
+  
+    resTemp <- sim_results$results %>%
+      mutate(
+        hypothesis_violated = sim_results$hypothesis_violated,
+        N = params$N[[1]], n = params$n[[1]], M = params$M[[1]]
+        )
+    
+    # Clean up memory
+    rm(sim_results)
+  
+    # Store the results of this scenario in the list
+    results_list[[i]] <- resTemp
+    
+    # Clean up memory
+    rm(resTemp)
+    
+  })
+  
+  # Record execution time
+  timing_log[[i]] <- tibble(
+    scenario_id = i,
+    hypothesis_violated = first(results_list[[i]]$hypothesis_violated),
+    N = first(results_list[[i]]$N),
+    n = first(results_list[[i]]$n),
+    M = first(results_list[[i]]$M),
+    elapsed_seconds = time_taken["elapsed"]
+  )
+  
+  cat(sprintf("Scenario %d (Hypothesis violated: %s) completed in %.2f seconds.\n",
+            i,
+            first(results_list[[i]]$hypothesis_violated),
+            time_taken["elapsed"]))
+}
+
+# 3. Combination and finalization of results
+resSimulation <- bind_rows(results_list) # Summary of results here
+timing_summary <- bind_rows(timing_log) # Summary of times
+
+# Clean up
+rm(results_list, timing_log)
+
+# Add a 'phi' column to indicate the phi value used
+resSimulation <-
+  resSimulation %>%
+  mutate(phi = case_when(estimand == "t_1" ~ "1",
+                         estimand == "t_2" ~ "0",
+                         estimand == "t_phiy" ~ as.character(constPhi),
+                         estimand == "t_phiSizey" ~ "size_Sr.",
+                         estimand == "t_nop1y" ~ "p1",
+                         TRUE ~ "/"),
+         .after = "estimand")
+
+# Display a preview
+print(head(resSimulation))
+```
+
+## 3.4. Saving raw simulation results
+
+```{r}
+# Save the 'resSimulation' object to a file named 'simulation_results.rds'
+# This file will be created in the working directory.
+saveRDS(resSimulation, file = "resultats/simulation_results.rds")
+
+# Also save the timing summary
+saveRDS(timing_summary, file = "resultats/simulation_timing.rds")
+```
